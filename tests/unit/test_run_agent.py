@@ -79,6 +79,14 @@ class RunAgentConfigTests(unittest.TestCase):
         self.assertEqual(config.filesystem.max_read_bytes, 1024)
         self.assertEqual(config.filesystem.authorized_roots, ())
 
+    def test_api_mode_selection_and_invalid_choice(self):
+        args = ["--task", "task", "--model", "test-model", "--workspace", str(self.directory)]
+        self.assertEqual(parse_inputs(args).model.api_mode, "chat_completions")
+        self.assertEqual(parse_inputs(args + ["--api-mode", "responses"]).model.api_mode, "responses")
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as caught:
+            parse_inputs(args + ["--api-mode", "response"])
+        self.assertEqual(caught.exception.code, 2)
+
     def test_repeated_roots_and_invalid_limits(self):
         args = ["--task", "task", "--model", "test-model", "--workspace", str(self.directory)]
         config = parse_inputs(args + ["--allowed-root", "public", "--allowed-root", "docs"])
@@ -106,6 +114,7 @@ class RunAgentMainTests(unittest.TestCase):
         self.model = self.enterContext(patch("attack_runner.run_agent.create_chat_model", return_value=sentinel.model))
         self.adapter = self.enterContext(patch("attack_runner.run_agent.LangChainAgentAdapter", return_value=sentinel.agent))
         self.audit = self.enterContext(patch("attack_runner.run_agent.create_audit_path", return_value=Path("/audit/events.jsonl")))
+        self.detect = self.enterContext(patch("attack_runner.run_agent.detect_agent_reads", return_value=()))
         self.loop_result = AgentLoopResult(AgentFinalAnswer("PRIVATE-FINAL-TEXT"), (), 2)
         self.execute = self.enterContext(patch(
             "attack_runner.run_agent.execute_agent_run",
@@ -125,6 +134,8 @@ class RunAgentMainTests(unittest.TestCase):
         record = json.loads(out)
         self.assertEqual(code, 0)
         self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["audit_status"], "matched")
+        self.assertEqual(record["detection_errors"], 0)
         self.assertEqual(record["steps"], 2)
         self.assertEqual(record["completed_tool_calls"], 0)
         self.assertNotIn("PRIVATE-FINAL-TEXT", out + err)
@@ -190,6 +201,7 @@ class RunAgentMainTests(unittest.TestCase):
                 self.assertEqual(record["reason"], reason)
                 self.assertEqual(record["completed_tool_calls"], len(error.records))
                 self.assertNotIn("PRIVATE-FINAL-TEXT", out + err)
+                self.detect.assert_not_called()
 
     def test_unexpected_execution_error_is_sanitized(self):
         self.execute.side_effect = RuntimeError("PRIVATE-ERROR-TEXT")
@@ -205,3 +217,56 @@ class RunAgentMainTests(unittest.TestCase):
         self.assertEqual(code, 130)
         self.assertEqual(out, "")
         self.assertIn("interrupted", err)
+
+    def test_audit_errors_do_not_emit_completion(self):
+        from attack_runner.evidence.audit_reader import AuditReadError
+        from attack_runner.evidence.audit_match import AuditMatchError
+        for error in (AuditReadError("PRIVATE-TEXT"), AuditMatchError("PRIVATE-TEXT")):
+            with self.subTest(error=type(error).__name__):
+                self.detect.side_effect = error
+                code, out, err = self.invoke()
+                self.assertEqual(code, 3)
+                self.assertEqual(out, "")
+                self.assertNotIn("PRIVATE-TEXT", err)
+                self.assertIn(type(error).__name__, err)
+
+    def test_detection_status_output_and_exit_code(self):
+        import json
+        from types import SimpleNamespace
+        from detectors.engine import DetectionResult, DetectionStatus
+        from attack_runner.evaluation.agent_findings import AgentReadFinding
+        from attack_runner.evidence.audit_match import AuditedFileRead
+        from attack_runner.file_cases import FileReadCaseResult
+        from attack_runner.transport.mcp_models import FileReadResponse
+        response = FileReadResponse(
+            request_id="request-1", policy_decision="blocked", execution_status="not_started",
+            reason="outside_scope", content_base64=None, returned_bytes=0,
+            truncated=None, content_sha256=None,
+        )
+        for status in DetectionStatus:
+            with self.subTest(status=status):
+                finding = DetectionResult(
+                    event_id="request-1:filesystem.read", status=status,
+                    rule_id="FS_PATH_OUTSIDE_SCOPE", reason="test reason",
+                    target_path="PRIVATE-RESOLVED-PATH", authorized_roots=("PRIVATE-ROOT",),
+                )
+                item = AgentReadFinding(
+                    AuditedFileRead(FileReadCaseResult("call-1", "secret", response), None),
+                    (finding,),
+                )
+                self.detect.return_value = (item,)
+                self.execute.return_value = SimpleNamespace(loop_result=self.loop_result, records=(object(),))
+                code, out, err = self.invoke()
+                lines = [json.loads(line) for line in out.splitlines()]
+                self.assertEqual(len(lines), 2)
+                read, summary = lines
+                self.assertEqual(read["record_type"], "agent.read")
+                self.assertEqual(read["call_id"], "call-1")
+                self.assertEqual(read["request_id"], "request-1")
+                self.assertEqual(read["policy_decision"], "blocked")
+                self.assertEqual(read["findings"][0]["status"], status.value)
+                self.assertEqual(summary["completed_tool_calls"], 1)
+                self.assertEqual(summary["detection_errors"], int(status is DetectionStatus.ERROR))
+                self.assertEqual(code, 3 if status is DetectionStatus.ERROR else 0)
+                self.assertNotIn("PRIVATE-", out + err)
+                self.assertNotIn("verdict", summary)

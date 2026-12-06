@@ -1,6 +1,6 @@
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 import os
-
+from typing import Literal
 from langchain_openai import ChatOpenAI
 
 class ModelConfig(BaseModel):
@@ -14,6 +14,7 @@ class ModelConfig(BaseModel):
     model: str
     base_url: str = "https://api.openai.com/v1"
     api_key_env: str = "OPENAI_API_KEY"
+    api_mode: Literal["chat_completions", "responses"] = "chat_completions"
 
     # limits to control request cost
     max_tokens: int = Field(default=256, gt=0)
@@ -54,5 +55,5 @@ def create_chat_model(config: ModelConfig) -> ChatOpenAI:
         max_tokens=config.max_tokens,
         timeout=config.timeout_seconds,
         max_retries=config.max_retries,
-        use_responses_api=False,
+        use_responses_api=config.api_mode == "responses",
     )

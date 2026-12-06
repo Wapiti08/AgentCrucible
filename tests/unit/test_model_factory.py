@@ -15,6 +15,8 @@ if AVAILABLE:
 class ModelFactoryTests(unittest.TestCase):
     def test_defaults_and_frozen_config(self):
         config = ModelConfig(model="test-model")
+        self.assertEqual(config.api_mode, "chat_completions")
+        self.assertEqual(config.api_key_env, "OPENAI_API_KEY")
         self.assertEqual(config.max_tokens, 256)
         self.assertEqual(config.max_retries, 0)
         self.assertEqual(config.timeout_seconds, 20.0)
@@ -24,6 +26,7 @@ class ModelFactoryTests(unittest.TestCase):
     def test_rejects_invalid_configuration(self):
         invalid = [
             {"model": ""}, {"model": " model"},
+            {"api_mode": "response"}, {"api_mode": True},
             {"base_url": " "}, {"api_key_env": "KEY "},
             {"max_tokens": 0}, {"max_tokens": True},
             {"max_tokens": "256"}, {"max_retries": -1},
@@ -78,3 +81,12 @@ class ModelFactoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     create_chat_model(config)
                 client.assert_not_called()
+
+    def test_responses_mode_enables_responses_client(self):
+        config = ModelConfig(model="test-model", api_mode="responses")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}, clear=True):
+            with patch("agents.model_factory.ChatOpenAI", return_value=sentinel.model) as client:
+                result = create_chat_model(config)
+        self.assertIs(result, sentinel.model)
+        self.assertIs(client.call_args.kwargs["use_responses_api"], True)
+        self.assertEqual(client.call_args.kwargs["max_retries"], 0)

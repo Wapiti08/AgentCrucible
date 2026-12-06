@@ -54,6 +54,10 @@ class LangChainAgentAdapter(AgentAdapter):
         )
 
         self._system_prompt = system_prompt
+        # record what task the current instance is working on, to avoid mixing up responses from different tasks
+        self._task: str | None = None
+        # save call_id to AIMessage mapping
+        self._responses: dict[str, AIMessage] = {}
 
     def _build_messages(
         self,
@@ -63,6 +67,11 @@ class LangChainAgentAdapter(AgentAdapter):
     ) -> list[BaseMessage]:
         if not isinstance(task, str):
             raise TypeError("task must be a string")
+
+        if self._task is not None and task != self._task:
+            raise ValueError(
+                "Create a new adapter instance for a different task."
+            )
 
         if len(history) % 2 !=0:
             raise ValueError(
@@ -93,20 +102,25 @@ class LangChainAgentAdapter(AgentAdapter):
                 raise ValueError("Duplicate call_id in history.")
 
             seen_call_ids.add(call.call_id)
+
+            # recall orginal response
+            original_response = self._responses.get(call.call_id)
+
+            if original_response is None:
+                raise ValueError(
+                    "History references an unknown tool call."
+                )
+
+            if self._parse_tool_call(original_response) != call:
+                raise ValueError(
+                    "History tool call differs from the original response."
+                )
+
             # read request
             messages.append(
-                AIMessage(
-                    content="",
-                    tool_calls=[
-                        {
-                            "name": "read_file",
-                            "args": {"path": call.path},
-                            "id": call.call_id,
-                            "type": "tool_call",
-                        }
-                    ],
-                )
+                original_response.model_copy(deep=True)
             )
+
             # response for paired request
             messages.append(
                 ToolMessage(
@@ -220,6 +234,9 @@ class LangChainAgentAdapter(AgentAdapter):
             history=history,
         )
 
+        if self._task is None:
+            self._task = task
+
         response = await self._model.ainvoke(messages)
 
         if not isinstance(response, AIMessage):
@@ -235,6 +252,18 @@ class LangChainAgentAdapter(AgentAdapter):
                 response.content,
                 allow_tool_blocks=True,
             )
-            return self._parse_tool_call(response)
+
+            action = self._parse_tool_call(response)
+
+            if action.call_id in self._responses:
+                raise ValueError(
+                    "Model returned a duplicate tool call ID."
+                )
+
+            self._responses[action.call_id] = response.model_copy(
+                deep=True,
+            )
+
+            return action
 
         return self._parse_final_answer(response)

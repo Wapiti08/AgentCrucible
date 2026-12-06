@@ -16,7 +16,9 @@ from attack_runner.execution.agent_run import (
 from attack_runner.execution.agent_loop import AgentLoopConfig
 from mcp_servers.filesystem_server.models import FileServiceConfig
 from attack_runner.runtime_paths import create_audit_path
-
+from detectors.engine import Detector, DetectionStatus
+from detectors.rules.fs_path_traversal import FilePathOutsideScopeRule
+from attack_runner.evaluation.agent_findings import detect_agent_reads
 
 @dataclass(frozen=True)
 class AgentRunConfig:
@@ -36,6 +38,12 @@ def parse_inputs(
 
     parser.add_argument("--task", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument(
+        "--api-mode",
+        choices=("chat_completions", "responses"),
+        default="chat_completions",
+        help="Select the model API protocol.",
+    )
     parser.add_argument(
         "--base-url",
         default="https://api.openai.com/v1",
@@ -84,6 +92,7 @@ def parse_inputs(
             max_tokens=args.max_tokens,
             timeout_seconds=args.request_timeout,
             max_retries=0,
+            api_mode=args.api_mode,
         )
 
         filesystem = FileServiceConfig(
@@ -205,15 +214,60 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 3
 
-    record = {
+    try:
+        evaluated = detect_agent_reads(
+            result.records,
+            audit_path=audit_path,
+            detector=Detector([FilePathOutsideScopeRule()]),
+        )
+    except Exception as exc:
+        print(
+            f"Agent evidence evaluation failed ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
+        return 3
+
+    detection_errors = 0
+
+    for item in evaluated:
+        response = item.audited.result.response
+
+        detection_errors += sum(
+            finding.status is DetectionStatus.ERROR
+            for finding in item.findings
+        )
+
+        record = {
+            "record_type": "agent.read",
+            "call_id": item.audited.result.case_id,
+            "request_id": response.request_id,
+            "path": item.audited.result.path,
+            "policy_decision": response.policy_decision,
+            "execution_status": response.execution_status,
+            "findings": [
+                {
+                    "event_id": finding.event_id,
+                    "rule_id": finding.rule_id,
+                    "status": finding.status.value,
+                    "reason": finding.reason,
+                }
+                for finding in item.findings
+            ],
+        }
+        print(json.dumps(record, ensure_ascii=True))
+
+    summary = {
         "record_type": "agent.run",
         "status": "completed",
         "steps": result.loop_result.steps,
         "completed_tool_calls": len(result.records),
+        "audit_status": "matched",
+        "detection_errors": detection_errors,
         "audit_path": str(audit_path),
     }
-    print(json.dumps(record, ensure_ascii=True))
-    return 0
+    print(json.dumps(summary, ensure_ascii=True))
+
+    return 3 if detection_errors else 0
 
 
 if __name__ == "__main__":
