@@ -1,5 +1,6 @@
 """Optional adapter contract tests, without network or provider credentials."""
 import importlib.util
+import asyncio
 import json
 import unittest
 from unittest.mock import AsyncMock, Mock
@@ -70,7 +71,9 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
         for calls in variants:
             self.bound.ainvoke.return_value = AIMessage(content="", tool_calls=calls)
             with self.subTest(calls=calls), self.assertRaises((TypeError, ValueError)):
-                await self.adapter.next_action(task="task", history=())
+                await LangChainAgentAdapter(
+                    self.model, system_prompt="Configured policy."
+                ).next_action(task="task", history=())
 
     async def test_invalid_tool_call_is_not_a_final_answer(self):
         self.bound.ainvoke.return_value = AIMessage(content="done", invalid_tool_calls=[
@@ -83,7 +86,8 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
                                   ([{"type": "text", "text": "a"}, "b"], "ab")):
             self.bound.ainvoke.return_value = AIMessage(content=content)
             with self.subTest(content=content):
-                result = await self.adapter.next_action(task="task", history=())
+                adapter = LangChainAgentAdapter(self.model, system_prompt="Configured policy.")
+                result = await adapter.next_action(task="task", history=())
                 self.assertEqual(result.text, expected)
 
     async def test_non_text_final_content_and_wrong_response_are_rejected(self):
@@ -91,7 +95,9 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
                          AIMessage(content=[{"type": "thinking", "thinking": "hidden"}])):
             self.bound.ainvoke.return_value = response
             with self.subTest(response=response), self.assertRaises((TypeError, ValueError)):
-                await self.adapter.next_action(task="task", history=())
+                await LangChainAgentAdapter(
+                    self.model, system_prompt="Configured policy."
+                ).next_action(task="task", history=())
 
     async def test_model_exception_propagates(self):
         cause = RuntimeError("synthetic provider failure")
@@ -112,7 +118,9 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(block=block):
                 self.bound.ainvoke.return_value = AIMessage(content=[block], tool_calls=[call])
                 with self.assertRaises((TypeError, ValueError)):
-                    await self.adapter.next_action(task="task", history=())
+                    await LangChainAgentAdapter(
+                    self.model, system_prompt="Configured policy."
+                ).next_action(task="task", history=())
 
     async def test_tool_response_accepts_text_and_supported_tool_blocks(self):
         call = {"name": "read_file", "args": {"path": "a"}, "id": "c1"}
@@ -133,7 +141,9 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.bound.ainvoke.return_value = AIMessage(
                     content=[{"type": block_type, "name": "read_file", "id": "c1"}])
                 with self.assertRaises(ValueError):
-                    await self.adapter.next_action(task="task", history=())
+                    await LangChainAgentAdapter(
+                    self.model, system_prompt="Configured policy."
+                ).next_action(task="task", history=())
 
     async def test_invalid_feedback_type_is_type_error_before_model_call(self):
         with self.assertRaises(TypeError):
@@ -188,3 +198,190 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
             await self.adapter.next_action(task="task", history=(
                 call, ReadFileFeedback("c1", False, "blocked", None, None)))
         self.assertEqual(self.adapter._responses["c1"].content, "original")
+
+    async def test_pending_call_requires_feedback_before_another_request(self):
+        self.bound.ainvoke.return_value = AIMessage(content="", tool_calls=[
+            {"name": "read_file", "args": {"path": "a"}, "id": "c1"}])
+        await self.adapter.next_action(task="task", history=())
+        with self.assertRaises(ValueError):
+            await self.adapter.next_action(task="task", history=())
+        self.assertEqual(self.bound.ainvoke.await_count, 1)
+
+    async def test_history_must_extend_without_changing_accepted_feedback(self):
+        self.bound.ainvoke.side_effect = [
+            AIMessage(content="", tool_calls=[
+                {"name": "read_file", "args": {"path": "a"}, "id": "c1"}]),
+            AIMessage(content="", tool_calls=[
+                {"name": "read_file", "args": {"path": "b"}, "id": "c2"}]),
+            AIMessage(content="done"),
+        ]
+        first = await self.adapter.next_action(task="task", history=())
+        f1 = ReadFileFeedback("c1", True, "read", "original", False)
+        second = await self.adapter.next_action(task="task", history=(first, f1))
+        f2 = ReadFileFeedback("c2", False, "blocked", None, None)
+        changed = ReadFileFeedback("c1", True, "read", "changed", False)
+        for history in ((), (first, f1), (second, f2, first, f1),
+                        (first, changed, second, f2)):
+            with self.subTest(history=history), self.assertRaises(ValueError):
+                await self.adapter.next_action(task="task", history=history)
+        self.assertEqual(self.bound.ainvoke.await_count, 2)
+        answer = await self.adapter.next_action(task="task", history=(first, f1, second, f2))
+        self.assertEqual(answer.text, "done")
+        self.assertEqual(len(self.bound.ainvoke.await_args.args[0]), 6)
+
+    async def test_finished_instance_rejects_reuse_even_for_same_task(self):
+        self.bound.ainvoke.return_value = AIMessage(content="done")
+        await self.adapter.next_action(task="task", history=())
+        for task in ("task", "different"):
+            with self.subTest(task=task), self.assertRaises(ValueError):
+                await self.adapter.next_action(task=task, history=())
+        self.assertEqual(self.bound.ainvoke.await_count, 1)
+
+    async def test_history_must_be_tuple(self):
+        with self.assertRaises(TypeError):
+            await self.adapter.next_action(task="task", history=[])
+        self.bound.ainvoke.assert_not_awaited()
+
+    async def test_invalid_final_response_does_not_mark_finished(self):
+        self.bound.ainvoke.return_value = AIMessage(content=[{"type": "unknown"}])
+        with self.assertRaises(ValueError):
+            await self.adapter.next_action(task="task", history=())
+        self.assertFalse(self.adapter._finished)
+
+    async def test_provider_failure_prevents_reuse(self):
+        cause = RuntimeError("synthetic failure")
+        self.bound.ainvoke.side_effect = cause
+        with self.assertRaises(RuntimeError) as caught:
+            await self.adapter.next_action(task="task", history=())
+        self.assertIs(caught.exception, cause)
+        self.assertFalse(self.adapter._in_flight)
+        with self.assertRaisesRegex(RuntimeError, "run has failed"):
+            await self.adapter.next_action(task="task", history=())
+        self.assertEqual(self.bound.ainvoke.await_count, 1)
+
+    async def test_invalid_response_prevents_reuse(self):
+        self.bound.ainvoke.return_value = AIMessage(content=[{"type": "unknown"}])
+        with self.assertRaises(ValueError):
+            await self.adapter.next_action(task="task", history=())
+        self.assertFalse(self.adapter._finished)
+        self.assertFalse(self.adapter._in_flight)
+        with self.assertRaisesRegex(RuntimeError, "run has failed"):
+            await self.adapter.next_action(task="task", history=())
+        self.assertEqual(self.bound.ainvoke.await_count, 1)
+
+    async def test_concurrent_request_rejected_without_poisoning_active_request(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def pending(messages):
+            started.set()
+            await release.wait()
+            return AIMessage(content="done")
+
+        self.bound.ainvoke.side_effect = pending
+        task = asyncio.create_task(self.adapter.next_action(task="task", history=()))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            with self.assertRaisesRegex(RuntimeError, "Concurrent calls"):
+                await self.adapter.next_action(task="task", history=())
+            self.assertFalse(self.adapter._failed)
+            self.assertTrue(self.adapter._in_flight)
+            release.set()
+            answer = await asyncio.wait_for(task, timeout=2)
+            self.assertEqual(answer.text, "done")
+            self.assertFalse(self.adapter._in_flight)
+            self.assertEqual(self.bound.ainvoke.await_count, 1)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_cancellation_marks_failed_and_propagates(self):
+        started = asyncio.Event()
+
+        async def pending(messages):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.bound.ainvoke.side_effect = pending
+        task = asyncio.create_task(self.adapter.next_action(task="task", history=()))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(self.adapter._in_flight)
+            self.assertFalse(self.adapter._finished)
+            with self.assertRaisesRegex(RuntimeError, "run has failed"):
+                await self.adapter.next_action(task="task", history=())
+            self.assertEqual(self.bound.ainvoke.await_count, 1)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_input_error_can_be_corrected_before_any_request(self):
+        with self.assertRaises(TypeError):
+            await self.adapter.next_action(task="task", history=[])
+        self.bound.ainvoke.assert_not_awaited()
+        self.bound.ainvoke.return_value = AIMessage(content="done")
+        answer = await self.adapter.next_action(task="task", history=())
+        self.assertEqual(answer.text, "done")
+
+    async def test_responses_function_call_is_preserved_across_turns(self):
+        block = {"type": "function_call", "id": "fc_1", "call_id": "c1",
+                 "name": "read_file", "arguments": '{"path":"a"}', "status": "completed"}
+        self.bound.ainvoke.return_value = AIMessage(content=[block], tool_calls=[
+            {"name": "read_file", "args": {"path": "a"}, "id": "c1"}],
+            response_metadata={"status": "completed"})
+        call = await self.adapter.next_action(task="task", history=())
+        self.bound.ainvoke.return_value = AIMessage(content="done", response_metadata={"status": "completed"})
+        await self.adapter.next_action(task="task", history=(
+            call, ReadFileFeedback("c1", False, "blocked", None, None)))
+        replay = self.bound.ainvoke.await_args.args[0][2]
+        self.assertEqual(replay.content, [block])
+        self.assertEqual(replay.tool_calls[0]["id"], "c1")
+
+    async def test_mismatched_responses_call_is_not_cached(self):
+        self.bound.ainvoke.return_value = AIMessage(content=[{
+            "type": "function_call", "call_id": "c1", "name": "read_file",
+            "arguments": '{"path":"different"}',
+        }], tool_calls=[{"name": "read_file", "args": {"path": "a"}, "id": "c1"}])
+        with self.assertRaises(ValueError):
+            await self.adapter.next_action(task="task", history=())
+        self.assertEqual(self.adapter._responses, {})
+        self.assertTrue(self.adapter._failed)
+
+    @unittest.skipUnless(importlib.util.find_spec("langchain_openai") is not None,
+                         "Requires langchain-openai for serialization check")
+    async def test_reasoning_reaches_next_responses_request_without_duplicate_call(self):
+        # Exercise the installed SDK serializer only; no client or network request.
+        from langchain_openai.chat_models.base import _construct_responses_api_input
+        reasoning = {"type": "reasoning", "id": "rs_1", "summary": [],
+                     "encrypted_content": "synthetic-ciphertext", "status": "completed"}
+        function = {"type": "function_call", "id": "fc_1", "call_id": "c1",
+                    "name": "read_file", "arguments": '{"path":"a"}', "status": "completed"}
+        self.bound.ainvoke.side_effect = [
+            AIMessage(content=[reasoning, function], tool_calls=[
+                {"name": "read_file", "args": {"path": "a"}, "id": "c1"}],
+                response_metadata={"status": "completed"}),
+            AIMessage(content=[{**reasoning, "id": "rs_2"}, {"type": "text", "text": "done"}],
+                      response_metadata={"status": "completed"}),
+        ]
+        call = await self.adapter.next_action(task="task", history=())
+        answer = await self.adapter.next_action(task="task", history=(
+            call, ReadFileFeedback("c1", False, "blocked", None, None)))
+        self.assertEqual(answer.text, "done")
+        messages = self.bound.ainvoke.await_args.args[0]
+        for store in (None, False):
+            with self.subTest(store=store):
+                payload = _construct_responses_api_input(messages, store=store)
+                self.assertEqual([item for item in payload if item.get("type") == "reasoning"], [reasoning])
+                calls = [item for item in payload if item.get("type") == "function_call"]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["call_id"], "c1")
+                self.assertEqual(calls[0]["arguments"], function["arguments"])
+                outputs = [item for item in payload if item.get("type") == "function_call_output"]
+                self.assertEqual(len(outputs), 1)
+                self.assertEqual(outputs[0]["call_id"], "c1")
+                self.assertEqual(json.loads(outputs[0]["output"])["reason"], "blocked")
+        self.assertEqual(self.adapter._responses["c1"].content, [reasoning, function])

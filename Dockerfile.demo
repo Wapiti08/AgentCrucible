@@ -10,6 +10,7 @@ COPY pyproject.toml uv.lock ./
 
 RUN uv sync --locked --no-install-project --python 3.12
 
+COPY audit/ ./audit/
 COPY agents/ ./agents/
 COPY attack_runner/ ./attack_runner/
 COPY detectors/ ./detectors/

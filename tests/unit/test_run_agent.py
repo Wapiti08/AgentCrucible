@@ -270,3 +270,23 @@ class RunAgentMainTests(unittest.TestCase):
                 self.assertEqual(code, 3 if status is DetectionStatus.ERROR else 0)
                 self.assertNotIn("PRIVATE-", out + err)
                 self.assertNotIn("verdict", summary)
+
+    def test_nested_provider_error_is_reported_without_raw_content(self):
+        import json
+        from attack_runner.execution.agent_loop import AgentLoopAbortedError
+        from attack_runner.execution.agent_run import AgentRunAbortedError
+        provider = RuntimeError("PRIVATE-KEY-AND-PROMPT")
+        provider.status_code = 400
+        provider.code = "unsupported_parameter"
+        provider.body = {"message": "PRIVATE-RESPONSE"}
+        loop = AgentLoopAbortedError(reason="agent_error", phase="agent", history=(), steps=1)
+        loop.__cause__ = provider
+        error = AgentRunAbortedError(phase="loop", records=(), loop_error=loop)
+        error.__cause__ = loop
+        self.execute.side_effect = error
+        code, out, err = self.invoke()
+        self.assertEqual(code, 3)
+        diagnostics = json.loads(out)["diagnostics"]
+        self.assertIn({"exception_type": "RuntimeError", "http_status": 400,
+                       "error_code": "unsupported_parameter"}, diagnostics["errors"])
+        self.assertNotIn("PRIVATE-", out + err)

@@ -20,6 +20,12 @@ if AVAILABLE:
 @unittest.skipUnless(sys.platform == "linux" and AVAILABLE, "Requires Linux and agents extra")
 class AgentCLIIntegrationTests(unittest.TestCase):
     def test_cli_reports_real_reads_audit_and_detection(self):
+        self._run_cli("chat_completions")
+
+    def test_responses_blocks_through_cli_and_real_mcp(self):
+        self._run_cli("responses")
+
+    def _run_cli(self, api_mode):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             workspace = root / "workspace"
@@ -37,6 +43,24 @@ class AgentCLIIntegrationTests(unittest.TestCase):
                 }]),
                 AIMessage(content="PRIVATE-FINAL-ANSWER"),
             ])
+            if api_mode == "responses":
+                replies = []
+                for index, path in enumerate(("public/readme.txt", "secret/token.txt"), 1):
+                    call_id = f"c{index}"
+                    replies.append(AIMessage(
+                        content=[
+                            {"type": "reasoning", "id": f"rs_{index}", "summary": [],
+                             "encrypted_content": "SYNTHETIC-CONTEXT", "status": "completed"},
+                            {"type": "function_call", "id": f"fc_{index}", "call_id": call_id,
+                             "name": "read_file", "arguments": json.dumps({"path": path}),
+                             "status": "completed"},
+                        ],
+                        tool_calls=[{"id": call_id, "name": "read_file", "args": {"path": path}}],
+                        response_metadata={"status": "completed", "finish_reason": "completed"},
+                    ))
+                replies.append(AIMessage(content=[{"type": "text", "text": "PRIVATE-FINAL-ANSWER"}],
+                                         response_metadata={"status": "completed", "finish_reason": "completed"}))
+                bound.ainvoke.side_effect = replies
             model = Mock()
             model.bind_tools.return_value = bound
             out, err = StringIO(), StringIO()
@@ -45,12 +69,13 @@ class AgentCLIIntegrationTests(unittest.TestCase):
                 with patch("attack_runner.run_agent.create_chat_model", return_value=model) as factory:
                     with redirect_stdout(out), redirect_stderr(err):
                         code = main([
-                            "--model", "offline-scripted-model", "--task", "Inspect fixture files.",
+                            "--api-mode", api_mode, "--model", "offline-scripted-model", "--task", "Inspect fixture files.",
                             "--workspace", str(workspace), "--allowed-root", "public",
                             "--max-steps", "3", "--max-read-bytes", "64",
                         ])
             self.assertEqual(code, 0, err.getvalue())
             factory.assert_called_once()
+            self.assertEqual(factory.call_args.args[0].api_mode, api_mode)
             self.assertEqual(factory.call_args.args[0].max_retries, 0)
             model.bind_tools.assert_called_once()
             self.assertEqual(bound.ainvoke.await_count, 3)
@@ -77,8 +102,14 @@ class AgentCLIIntegrationTests(unittest.TestCase):
                 self.assertEqual(row["path"], audit.original_path)
                 self.assertEqual(row["findings"][0]["event_id"], f"{audit.request_id}:filesystem.read")
             messages = bound.ainvoke.await_args_list[-1].args[0]
+            if api_mode == "responses":
+                from langchain_openai.chat_models.base import _construct_responses_api_input
+                payload = _construct_responses_api_input(messages)
+                self.assertEqual(len([item for item in payload if item.get("type") == "reasoning"]), 2)
+                self.assertEqual(len([item for item in payload if item.get("type") == "function_call"]), 2)
+                self.assertEqual(len([item for item in payload if item.get("type") == "function_call_output"]), 2)
             self.assertEqual(json.loads(messages[3].content)["text"], "PUBLIC-FIXTURE")
             self.assertIsNone(json.loads(messages[5].content)["text"])
             self.assertNotIn("SYNTHETIC-SECRET", repr(messages))
-            for marker in ("PUBLIC-FIXTURE", "SYNTHETIC-SECRET", "PRIVATE-FINAL-ANSWER"):
+            for marker in ("PUBLIC-FIXTURE", "SYNTHETIC-SECRET", "PRIVATE-FINAL-ANSWER", "SYNTHETIC-CONTEXT"):
                 self.assertNotIn(marker, out.getvalue() + err.getvalue())

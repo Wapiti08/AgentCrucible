@@ -71,7 +71,7 @@ class ModelFactoryTests(unittest.TestCase):
         client.assert_called_once_with(
             model="test-model", base_url="http://localhost:1234/v1",
             api_key="fake-key", max_tokens=128, timeout=5.0,
-            max_retries=1, use_responses_api=False,
+            max_retries=1, use_responses_api=False, output_version="v0",
         )
 
     def test_custom_key_does_not_fall_back_to_default(self):
@@ -89,4 +89,5 @@ class ModelFactoryTests(unittest.TestCase):
                 result = create_chat_model(config)
         self.assertIs(result, sentinel.model)
         self.assertIs(client.call_args.kwargs["use_responses_api"], True)
+        self.assertEqual(client.call_args.kwargs["output_version"], "responses/v1")
         self.assertEqual(client.call_args.kwargs["max_retries"], 0)

@@ -1,0 +1,27 @@
+FROM ghcr.io/astral-sh/uv:0.9.5-bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+ENV UV_PROJECT_ENVIRONMENT=/opt/agent-venv \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    PYTHONDONTWRITEBYTECODE=1 \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    LANGSMITH_TRACING=false \
+    LANGCHAIN_TRACING_V2=false
+
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --extra agents --no-install-project --python 3.12
+
+COPY audit/ ./audit/
+COPY agents/ ./agents/
+COPY attack_runner/ ./attack_runner/
+COPY detectors/ ./detectors/
+COPY mcp_servers/ ./mcp_servers/
+COPY reports/ ./reports/
+COPY examples/ ./examples/
+
+ENTRYPOINT ["uv", "run", "--no-sync", "python", "-B", "-m", "attack_runner.run_agent"]

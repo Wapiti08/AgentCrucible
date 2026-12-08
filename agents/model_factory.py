@@ -56,4 +56,9 @@ def create_chat_model(config: ModelConfig) -> ChatOpenAI:
         timeout=config.timeout_seconds,
         max_retries=config.max_retries,
         use_responses_api=config.api_mode == "responses",
+        output_version=(
+            "responses/v1"
+            if config.api_mode == "responses"
+            else "v0"
+        ),
     )

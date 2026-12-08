@@ -1,39 +1,18 @@
-from langchain_core.language_models.chat_models import BaseChatModel
-from agents.base import AgentAdapter
-from agents.models import AgentAction, AgentHistoryItem, AgentFinalAnswer
-from agents.models import ReadFileCall, ReadFileFeedback
-import json
-from langchain_core.messages import (
-    AIMessage,
-    BaseMessage,
-    HumanMessage,
-    SystemMessage,
-    ToolMessage
-)
+"""Single-run LangChain adapter: session state and model invocation."""
 
-def _read_file_tool_schema() -> dict[str, object]:
-    return {
-        "name": "read_file",
-        "description": (
-            "Read a file through the filesystem service. "
-            "Returns UTF-8 text or a failure reason. "
-            "Content may be truncated."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": (
-                        "The file path to read. Relative paths are "
-                        "interpreted against the configured workspace."
-                    ),
-                },
-            },
-            "required": ["path"],
-            "additionalProperties": False,
-        },
-    }
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage
+
+from agents.base import AgentAdapter
+from agents.errors import ModelResponseError, ModelResponseTypeError, ResponseErrorCode
+from agents.models import AgentAction, AgentHistoryItem, ReadFileCall, ReadFileFeedback
+from .langchain_messages import build_messages, read_file_tool_schema
+from .langchain_response import (
+    parse_final_answer,
+    parse_tool_call,
+    validate_content,
+    validate_response_completion,
+)
 
 
 class LangChainAgentAdapter(AgentAdapter):
@@ -50,7 +29,7 @@ class LangChainAgentAdapter(AgentAdapter):
             raise ValueError("system_prompt must not be blank.")
 
         self._model = model.bind_tools(
-            [_read_file_tool_schema()],
+            [read_file_tool_schema()],
         )
 
         self._system_prompt = system_prompt
@@ -58,13 +37,20 @@ class LangChainAgentAdapter(AgentAdapter):
         self._task: str | None = None
         # save call_id to AIMessage mapping
         self._responses: dict[str, AIMessage] = {}
+        # define history variable to save accepted call-feedback pairs from last round
+        self._history: tuple[AgentHistoryItem, ...] = ()
+        # check whether returned final answer
+        self._finished = False
 
-    def _build_messages(
+        self._in_flight = False
+        self._failed = False
+
+    def _validate_history(
         self,
         *,
         task: str,
         history: tuple[AgentHistoryItem, ...],
-    ) -> list[BaseMessage]:
+    ) -> None:
         if not isinstance(task, str):
             raise TypeError("task must be a string")
 
@@ -77,11 +63,6 @@ class LangChainAgentAdapter(AgentAdapter):
             raise ValueError(
                 "History must contain complete call-feedback pairs."
             )
-
-        messages: list[BaseMessage] = [
-            SystemMessage(content=self._system_prompt),
-            HumanMessage(content=task),
-        ]
 
         seen_call_ids: set[str] = set()
 
@@ -111,117 +92,22 @@ class LangChainAgentAdapter(AgentAdapter):
                     "History references an unknown tool call."
                 )
 
-            if self._parse_tool_call(original_response) != call:
+            if parse_tool_call(original_response) != call:
                 raise ValueError(
                     "History tool call differs from the original response."
                 )
 
-            # read request
-            messages.append(
-                original_response.model_copy(deep=True)
-            )
-
-            # response for paired request
-            messages.append(
-                ToolMessage(
-                    tool_call_id=call.call_id,
-                    content=json.dumps(
-                        {
-                            "succeeded": feedback.succeeded,
-                            "reason": feedback.reason,
-                            "text": feedback.text,
-                            "truncated": feedback.truncated,
-                        },
-                        ensure_ascii=True,
-                        allow_nan=False,
-                    ),
-                )
-            )
-
-        return messages
-
-    @staticmethod
-    def _parse_tool_call(
-        response: AIMessage,
-    ) -> ReadFileCall:
-
-        if len(response.tool_calls) != 1:
-            raise ValueError(
-                "Expected exactly one tool call."
-            )
-
-        tool_call = response.tool_calls[0]
-
-        if tool_call["name"] != "read_file":
-            raise ValueError("Model requested an unsupported tool.")
-
-        arguments = tool_call["args"]
-
-        if not isinstance(arguments, dict):
-            raise TypeError("Tool arguments must be an object.")
-
-        if set(arguments) != {"path"}:
-            raise ValueError(
-                "read_file requires only the path argument."
-            )
-
-        return ReadFileCall(
-            call_id=tool_call["id"],
-            path=arguments["path"],
+        # use 2 as the step due to saved pair setting up
+        history_call_ids = tuple(
+            history[index].call_id for index in range(0, len(history), 2)
         )
 
-    @classmethod
-    def _parse_final_answer(
-        cls,
-        response: AIMessage,
-    ) -> AgentFinalAnswer:
-        # in order to call staticmethod
-        text = cls._validate_content(
-            response.content,
-            allow_tool_blocks=False,
-        )
-        return AgentFinalAnswer(text=text)
+        if history_call_ids != tuple(self._responses):
+            raise ValueError(
+                "History must include every proposed call "
+                "in its original order, with feedback."
+            )
 
-    @staticmethod
-    def _validate_content(
-        content: str | list[str | dict],
-        *,
-        allow_tool_blocks: bool,
-    ) -> str:
-        if isinstance(content, str):
-            return content
-
-        if not isinstance(content, list):
-            raise TypeError("Model content must be text or a list.")
-
-        parts: list[str] = []
-
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-                continue
-
-            if isinstance(block, dict):
-                block_type = block.get("type")
-
-                if block_type == "text":
-                    text = block.get("text")
-
-                    if not isinstance(text, str):
-                        raise TypeError("Text block must contain text.")
-
-                    parts.append(text)
-                    continue
-
-                if (
-                    allow_tool_blocks
-                    and block_type in ("tool_use", "tool_call")
-                ):
-                    continue
-
-            raise ValueError("Unsupported model content block.")
-
-        return "".join(parts)
 
     async def next_action(
         self,
@@ -229,41 +115,81 @@ class LangChainAgentAdapter(AgentAdapter):
         task: str,
         history: tuple[AgentHistoryItem, ...],
     ) -> AgentAction:
-        messages = self._build_messages(
+
+        if self._finished:
+            raise ValueError(
+                "This run has finished. Create a new adapter instance."
+            )
+
+        # check conflict between in-flight and failed state
+        if self._in_flight:
+            raise RuntimeError(
+                "Concurrent calls on one adapter are not supported."
+            )
+
+        if self._failed:
+            raise RuntimeError(
+                "This run has failed. Create a new adapter instance."
+            )
+
+        if not isinstance(history, tuple):
+            raise TypeError("history must be a tuple.")
+
+        if history[:len(self._history)] != self._history:
+            raise ValueError(
+                "Previously accepted history must not change."
+            )
+
+        self._validate_history(task=task, history=history)
+        messages = build_messages(
+            system_prompt=self._system_prompt,
             task=task,
             history=history,
+            responses=self._responses,
         )
+
+        self._history = history
 
         if self._task is None:
             self._task = task
 
-        response = await self._model.ainvoke(messages)
+        self._in_flight = True
 
-        if not isinstance(response, AIMessage):
-            raise TypeError("Expected an AIMessage response.")
+        try:
+            response = await self._model.ainvoke(messages)
 
-        if response.invalid_tool_calls:
-            raise ValueError(
-                "Model returned malformed tool calls."
-            )
+            if not isinstance(response, AIMessage):
+                raise ModelResponseTypeError(ResponseErrorCode.INVALID_RESPONSE_TYPE)
 
-        if response.tool_calls:
-            self._validate_content(
-                response.content,
-                allow_tool_blocks=True,
-            )
+            # check whether stopped due to token limitation
+            validate_response_completion(response)
 
-            action = self._parse_tool_call(response)
+            if response.invalid_tool_calls:
+                raise ModelResponseError(ResponseErrorCode.MALFORMED_TOOL_CALL)
 
-            if action.call_id in self._responses:
-                raise ValueError(
-                    "Model returned a duplicate tool call ID."
+            if response.tool_calls:
+                validate_content(
+                    response.content,
+                    allow_tool_blocks=True,
                 )
 
-            self._responses[action.call_id] = response.model_copy(
-                deep=True,
-            )
+                action = parse_tool_call(response)
 
-            return action
+                if action.call_id in self._responses:
+                    raise ModelResponseError(ResponseErrorCode.DUPLICATE_TOOL_CALL)
 
-        return self._parse_final_answer(response)
+                self._responses[action.call_id] = response.model_copy(
+                    deep=True,
+                )
+
+                return action
+
+            answer = parse_final_answer(response)
+            self._finished = True
+            return answer
+
+        except BaseException:
+            self._failed = True
+            raise
+        finally:
+            self._in_flight = False

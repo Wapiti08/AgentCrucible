@@ -22,6 +22,7 @@ agents = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = [
+    "audit", "audit.*",
     "agents", "agents.*",
     "apps", "apps.*",
     "attack_runner", "attack_runner.*",

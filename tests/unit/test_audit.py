@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock
 
 from mcp_servers.filesystem_server.audit import (
-    AuditWriteError, JsonlAuditWriter, build_audit_record,
+    AuditWriteError, JsonlAuditWriter, build_audit_record, serialize_audit_record,
 )
 from mcp_servers.filesystem_server.models import ReadResult, PolicyDecision, ExecutionStatus
 from mcp_servers.filesystem_server.tools import FileTools
@@ -47,6 +47,7 @@ class AuditTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 writer = object.__new__(JsonlAuditWriter)
                 writer._failed = False
+                writer._serializer = serialize_audit_record
                 stream = Mock()
                 stream.closed = False
                 stream.write.side_effect = lambda line: 1 if mode == "short" else len(line)
@@ -59,6 +60,7 @@ class AuditTests(unittest.TestCase):
                 with self.assertRaises(AuditWriteError):
                     tool.read_file("public/a\nb")
                 service.read.assert_called_once()
+                self.assertEqual(stream.write.call_count, 1)
                 writes = stream.write.call_count
                 with self.assertRaises(AuditWriteError):
                     tool.read_file("public/other")

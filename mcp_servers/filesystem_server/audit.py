@@ -3,8 +3,7 @@ from typing import Literal
 import json
 from .models import ExecutionStatus, PolicyDecision, ReadResult
 from pathlib import Path
-from types import TracebackType
-from typing import Self
+from audit.jsonl import AuditWriteError, JsonlAuditWriter as BaseJsonlAuditWriter
 
 @dataclass(frozen=True)
 class FileReadAuditRecord:
@@ -54,70 +53,8 @@ def serialize_audit_record(record: FileReadAuditRecord) -> str:
     ) + "\n"
 
 
-# define the creation and closure of the writer
-class AuditWriteError(RuntimeError):
-    """The audit record could not be stored reliably."""
+class JsonlAuditWriter(BaseJsonlAuditWriter[FileReadAuditRecord]):
+    """File-service adapter preserving the existing constructor and imports."""
 
-
-class JsonlAuditWriter:
     def __init__(self, path: Path) -> None:
-        self._failed = False
-
-        try:
-            self._stream = path.open(
-                # exclusive creation model, failed if exists
-                mode="x",
-                encoding="utf-8",
-                newline="\n",
-            )
-        except OSError as exc:
-            raise AuditWriteError(
-                    "Unable to create the audit file."
-                ) from exc
-
-    def write(self, record: FileReadAuditRecord) -> None:
-
-        self.ensure_available()
-
-        try:
-            line = serialize_audit_record(record)
-
-            written = self._stream.write(line)
-            if written != len(line):
-                raise OSError("Incomplete audit record write.")
-
-            self._stream.flush()
-
-        except Exception as exc:
-            self._failed = True
-            raise AuditWriteError(
-                "Unable to write the audit record."
-            ) from exc
-
-    def ensure_available(self) -> None:
-        if self._stream.closed or self._failed:
-            raise AuditWriteError("The audit writer is unavailable.")
-
-    def close(self) -> None:
-        if self._stream.closed:
-            return
-
-        try:
-            self._stream.close()
-        except OSError as exc:
-            self._failed = True
-            raise AuditWriteError(
-                "Unable to close the audit file."
-            ) from exc
-
-    def __enter__(self) -> Self:
-        self.ensure_available()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        self.close()
+        super().__init__(path, serializer=serialize_audit_record)

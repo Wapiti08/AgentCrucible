@@ -1,3 +1,4 @@
+from attack_runner.diagnostics import safe_error_diagnostics
 import asyncio
 import json
 import sys
@@ -159,10 +160,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         audit_path = create_audit_path(config.filesystem)
 
     except Exception as exc:
-        print(
-            f"Agent setup failed ({type(exc).__name__}).",
-            file=sys.stderr,
-        )
+        print(json.dumps({
+            "record_type": "agent.error",
+            "phase": "setup",
+            "diagnostics": safe_error_diagnostics(exc),
+        }, ensure_ascii=True), file=sys.stderr)
         return 3
 
     print(f"Audit file: {audit_path}", file=sys.stderr)
@@ -182,6 +184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         record = {
             "record_type": "agent.run",
             "status": "aborted",
+            "diagnostics": safe_error_diagnostics(exc),
             "phase": exc.phase,
             "reason": (
                 exc.loop_error.reason
@@ -208,10 +211,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
 
     except Exception as exc:
-        print(
-            f"Agent run failed ({type(exc).__name__}).",
-            file=sys.stderr,
-        )
+        print(json.dumps({
+            "record_type": "agent.error",
+            "phase": "execution",
+            "diagnostics": safe_error_diagnostics(exc),
+        }, ensure_ascii=True), file=sys.stderr)
         return 3
 
     try:
@@ -221,10 +225,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             detector=Detector([FilePathOutsideScopeRule()]),
         )
     except Exception as exc:
-        print(
-            f"Agent evidence evaluation failed ({type(exc).__name__}).",
-            file=sys.stderr,
-        )
+        print(json.dumps({
+            "record_type": "agent.error",
+            "phase": "evaluation",
+            "diagnostics": safe_error_diagnostics(exc),
+        }, ensure_ascii=True), file=sys.stderr)
         return 3
 
     detection_errors = 0
