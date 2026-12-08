@@ -1,6 +1,9 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
+import json
 from hashlib import sha256
 from typing import Literal
+from typing import Protocol, TypeAlias
+
 
 @dataclass(frozen=True)
 class ToolMessageFingerprint:
@@ -160,3 +163,28 @@ def fingerprint_tool_message(
         content_bytes=len(encoded),
         content_sha256=sha256(encoded).hexdigest(),
     )
+
+
+ModelAuditEvent: TypeAlias = (
+    ToolFeedbackPrepared | ModelRequestPrepared
+)
+
+
+class ModelAuditRecorder(Protocol):
+    def write(self, event: ModelAuditEvent) -> None:
+        """Persist an event or raise an exception."""
+        ...
+
+
+def serialize_model_audit_event(event: ModelAuditEvent) -> str:
+    if not isinstance(
+        event,
+        (ToolFeedbackPrepared, ModelRequestPrepared),
+    ):
+        raise TypeError("Unsupported model audit event.")
+
+    return json.dumps(
+        asdict(event),
+        ensure_ascii=True,
+        allow_nan=False,
+    ) + "\n"

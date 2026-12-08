@@ -114,6 +114,7 @@ class RunAgentMainTests(unittest.TestCase):
         self.model = self.enterContext(patch("attack_runner.run_agent.create_chat_model", return_value=sentinel.model))
         self.adapter = self.enterContext(patch("attack_runner.run_agent.LangChainAgentAdapter", return_value=sentinel.agent))
         self.audit = self.enterContext(patch("attack_runner.run_agent.create_audit_path", return_value=Path("/audit/events.jsonl")))
+        self.writer = self.enterContext(patch("attack_runner.run_agent.JsonlAuditWriter"))
         self.detect = self.enterContext(patch("attack_runner.run_agent.detect_agent_reads", return_value=()))
         self.loop_result = AgentLoopResult(AgentFinalAnswer("PRIVATE-FINAL-TEXT"), (), 2)
         self.execute = self.enterContext(patch(
@@ -141,6 +142,12 @@ class RunAgentMainTests(unittest.TestCase):
         self.assertNotIn("PRIVATE-FINAL-TEXT", out + err)
         self.assertNotIn("verdict", record)
         self.assertIn("/audit/events.jsonl", err)
+        self.audit.assert_called_once()
+        self.assertEqual(self.writer.call_args.args[0], Path("/audit/model-events.jsonl"))
+        self.assertIs(self.adapter.call_args.kwargs["audit_recorder"],
+                      self.writer.return_value.__enter__.return_value)
+        self.assertTrue(self.adapter.call_args.kwargs["run_id"])
+        self.writer.return_value.__exit__.assert_called_once()
         self.execute.assert_awaited_once()
         kwargs = self.execute.await_args.kwargs
         self.assertEqual(kwargs["task"], "test task")

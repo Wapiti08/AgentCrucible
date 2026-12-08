@@ -47,7 +47,10 @@ class LangChainMCPTests(unittest.IsolatedAsyncioTestCase):
             ])
             model = Mock()
             model.bind_tools.return_value = bound
-            agent = LangChainAgentAdapter(model, system_prompt="Read fixture files.")
+            agent = LangChainAgentAdapter(
+                model, system_prompt="Read fixture files.",
+                audit_recorder=Mock(spec=["write"]), run_id="integration-run",
+            )
             async with asyncio.timeout(30):
                 async with connect_filesystem_server(config, audit_path=audit_path) as session:
                     executor = MCPReadExecutor(session, max_read_bytes=64)

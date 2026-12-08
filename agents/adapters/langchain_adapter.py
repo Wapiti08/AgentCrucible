@@ -4,6 +4,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 
 from agents.base import AgentAdapter
+from agents.audit import ModelAuditRecorder
 from agents.errors import ModelResponseError, ModelResponseTypeError, ResponseErrorCode
 from agents.models import AgentAction, AgentHistoryItem, ReadFileCall, ReadFileFeedback
 from .langchain_messages import build_messages, read_file_tool_schema
@@ -21,12 +22,28 @@ class LangChainAgentAdapter(AgentAdapter):
         model: BaseChatModel,
         *,
         system_prompt: str,
+        audit_recorder: ModelAuditRecorder,
+        run_id: str,
     ) -> None:
         if not isinstance(system_prompt, str):
             raise TypeError("system_prompt must be a string.")
 
         if not system_prompt.strip():
             raise ValueError("system_prompt must not be blank.")
+
+        if not isinstance(run_id, str):
+            raise TypeError("run_id must be a string.")
+
+        if not run_id.strip():
+            raise ValueError("run_id must not be blank.")
+
+        if not callable(getattr(audit_recorder, "write", None)):
+            raise TypeError(
+                "audit_recorder must provide a callable write method."
+            )
+
+        self._audit_recorder = audit_recorder
+        self._run_id = run_id
 
         self._model = model.bind_tools(
             [read_file_tool_schema()],

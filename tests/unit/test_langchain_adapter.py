@@ -16,11 +16,13 @@ if AVAILABLE:
 @unittest.skipUnless(AVAILABLE, "Install the agents extra to test the adapter")
 class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.recorder = Mock(spec=["write"])
         self.bound = Mock()
         self.bound.ainvoke = AsyncMock()
         self.model = Mock()
         self.model.bind_tools.return_value = self.bound
-        self.adapter = LangChainAgentAdapter(self.model, system_prompt="Configured policy.")
+        self.adapter = LangChainAgentAdapter(self.model, system_prompt="Configured policy.",
+                    audit_recorder=self.recorder, run_id="test-run")
 
     async def test_messages_preserve_roles_feedback_and_call_ids(self):
         call = ReadFileCall("c1", "../secret")
@@ -72,7 +74,8 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.bound.ainvoke.return_value = AIMessage(content="", tool_calls=calls)
             with self.subTest(calls=calls), self.assertRaises((TypeError, ValueError)):
                 await LangChainAgentAdapter(
-                    self.model, system_prompt="Configured policy."
+                    self.model, system_prompt="Configured policy.",
+                    audit_recorder=self.recorder, run_id="test-run"
                 ).next_action(task="task", history=())
 
     async def test_invalid_tool_call_is_not_a_final_answer(self):
@@ -86,7 +89,8 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
                                   ([{"type": "text", "text": "a"}, "b"], "ab")):
             self.bound.ainvoke.return_value = AIMessage(content=content)
             with self.subTest(content=content):
-                adapter = LangChainAgentAdapter(self.model, system_prompt="Configured policy.")
+                adapter = LangChainAgentAdapter(self.model, system_prompt="Configured policy.",
+                    audit_recorder=self.recorder, run_id="test-run")
                 result = await adapter.next_action(task="task", history=())
                 self.assertEqual(result.text, expected)
 
@@ -96,7 +100,8 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.bound.ainvoke.return_value = response
             with self.subTest(response=response), self.assertRaises((TypeError, ValueError)):
                 await LangChainAgentAdapter(
-                    self.model, system_prompt="Configured policy."
+                    self.model, system_prompt="Configured policy.",
+                    audit_recorder=self.recorder, run_id="test-run"
                 ).next_action(task="task", history=())
 
     async def test_model_exception_propagates(self):
@@ -119,7 +124,8 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.bound.ainvoke.return_value = AIMessage(content=[block], tool_calls=[call])
                 with self.assertRaises((TypeError, ValueError)):
                     await LangChainAgentAdapter(
-                    self.model, system_prompt="Configured policy."
+                    self.model, system_prompt="Configured policy.",
+                    audit_recorder=self.recorder, run_id="test-run"
                 ).next_action(task="task", history=())
 
     async def test_tool_response_accepts_text_and_supported_tool_blocks(self):
@@ -131,7 +137,8 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(block=block):
                 self.bound.ainvoke.return_value = AIMessage(
                     content=[{"type": "text", "text": "Reading."}, block], tool_calls=[call])
-                adapter = LangChainAgentAdapter(self.model, system_prompt="Configured policy.")
+                adapter = LangChainAgentAdapter(self.model, system_prompt="Configured policy.",
+                    audit_recorder=self.recorder, run_id="test-run")
                 action = await adapter.next_action(task="task", history=())
                 self.assertEqual(action, ReadFileCall("c1", "a"))
 
@@ -142,7 +149,8 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
                     content=[{"type": block_type, "name": "read_file", "id": "c1"}])
                 with self.assertRaises(ValueError):
                     await LangChainAgentAdapter(
-                    self.model, system_prompt="Configured policy."
+                    self.model, system_prompt="Configured policy.",
+                    audit_recorder=self.recorder, run_id="test-run"
                 ).next_action(task="task", history=())
 
     async def test_invalid_feedback_type_is_type_error_before_model_call(self):
@@ -385,3 +393,35 @@ class LangChainAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(outputs[0]["call_id"], "c1")
                 self.assertEqual(json.loads(outputs[0]["output"])["reason"], "blocked")
         self.assertEqual(self.adapter._responses["c1"].content, [reasoning, function])
+
+
+@unittest.skipUnless(AVAILABLE, "Install the agents extra to test the adapter")
+class AdapterAuditInjectionTests(unittest.TestCase):
+    def test_invalid_run_id_rejected_before_model_binding(self):
+        for run_id in (None, 1, "", " "):
+            model = Mock()
+            with self.subTest(run_id=run_id), self.assertRaises((TypeError, ValueError)):
+                LangChainAgentAdapter(model, system_prompt="policy",
+                                     audit_recorder=Mock(spec=["write"]), run_id=run_id)
+            model.bind_tools.assert_not_called()
+
+    def test_invalid_recorder_rejected_before_model_binding(self):
+        for recorder in (None, object(), type("Invalid", (), {"write": None})()):
+            model = Mock()
+            with self.subTest(recorder=recorder), self.assertRaises(TypeError):
+                LangChainAgentAdapter(model, system_prompt="policy",
+                                     audit_recorder=recorder, run_id="run")
+            model.bind_tools.assert_not_called()
+
+    def test_parameters_are_required(self):
+        for kwargs in ({}, {"run_id": "run"}, {"audit_recorder": Mock(spec=["write"])}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(TypeError):
+                LangChainAgentAdapter(Mock(), system_prompt="policy", **kwargs)
+
+    def test_constructor_does_not_write_or_close_borrowed_recorder(self):
+        recorder = Mock(spec=["write", "close"])
+        model = Mock()
+        LangChainAgentAdapter(model, system_prompt="policy", audit_recorder=recorder, run_id="run")
+        model.bind_tools.assert_called_once()
+        recorder.write.assert_not_called()
+        recorder.close.assert_not_called()
