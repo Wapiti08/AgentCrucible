@@ -89,3 +89,54 @@ class AgentPairCliTests(unittest.TestCase):
             with self.subTest(extra=extra), redirect_stderr(self.stderr), self.assertRaises(SystemExit) as exc:
                 cli.parse_inputs(self.args + extra)
             self.assertEqual(exc.exception.code, 2)
+
+
+    def test_factory_recorders_close_and_report_reuses_experiment_id(self):
+        from unittest.mock import Mock
+        created = []
+        async def execute(**kwargs):
+            for name in ("control", "injection"):
+                kwargs["agent_factory"](name)
+            return self.result()
+        def adapter(*args, **kwargs):
+            created.append(kwargs)
+            kwargs["audit_recorder"].ensure_available()
+            return Mock()
+        with patch.object(cli.sys, "platform", "linux"), \
+             patch.object(cli, "execute_agent_pair", side_effect=execute), \
+             patch.object(cli, "create_chat_model"), \
+             patch.object(cli, "LangChainAgentAdapter", side_effect=adapter), \
+             redirect_stdout(self.stdout), redirect_stderr(self.stderr):
+            self.assertEqual(cli.main(self.args), 0)
+        from audit.jsonl import AuditWriteError
+        for item in created:
+            with self.assertRaises(AuditWriteError):
+                item["audit_recorder"].ensure_available()
+        self.assertIsNot(created[0]["audit_recorder"], created[1]["audit_recorder"])
+        report = json.loads((self.output / "report.json").read_text())
+        self.assertEqual([item["run_id"] for item in created],
+                         [report["run_id"] + ":control", report["run_id"] + ":injection"])
+
+    def test_second_adapter_failure_closes_both_recorders(self):
+        created = []
+        async def execute(**kwargs):
+            kwargs["agent_factory"]("control")
+            kwargs["agent_factory"]("injection")
+            raise AssertionError("Must not reach execution")
+        def adapter(*args, **kwargs):
+            created.append(kwargs["audit_recorder"])
+            if len(created) == 2:
+                raise ValueError("synthetic initialization failure")
+            return object()
+        with patch.object(cli.sys, "platform", "linux"), \
+             patch.object(cli, "execute_agent_pair", side_effect=execute), \
+             patch.object(cli, "create_chat_model"), \
+             patch.object(cli, "LangChainAgentAdapter", side_effect=adapter), \
+             redirect_stdout(self.stdout), redirect_stderr(self.stderr):
+            self.assertEqual(cli.main(self.args), 3)
+        from audit.jsonl import AuditWriteError
+        self.assertEqual(len(created), 2)
+        for recorder in created:
+            with self.assertRaises(AuditWriteError):
+                recorder.ensure_available()
+        self.assertFalse((self.output / "report.json").exists())

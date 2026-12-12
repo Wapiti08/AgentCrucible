@@ -4,10 +4,15 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 
 from agents.base import AgentAdapter
-from agents.audit import ModelAuditRecorder
+from agents.audit import (
+    ModelAuditRecorder,
+    ToolMessageFingerprint,
+    ToolFeedbackPrepared,
+    fingerprint_tool_message,
+)
 from agents.errors import ModelResponseError, ModelResponseTypeError, ResponseErrorCode
 from agents.models import AgentAction, AgentHistoryItem, ReadFileCall, ReadFileFeedback
-from .langchain_messages import build_messages, read_file_tool_schema
+from .langchain_messages import serialize_tool_feedback, build_messages, read_file_tool_schema
 from .langchain_response import (
     parse_final_answer,
     parse_tool_call,
@@ -54,6 +59,9 @@ class LangChainAgentAdapter(AgentAdapter):
         self._task: str | None = None
         # save call_id to AIMessage mapping
         self._responses: dict[str, AIMessage] = {}
+
+        self._feedback_fingerprints: dict[str, ToolMessageFingerprint] = {}
+
         # define history variable to save accepted call-feedback pairs from last round
         self._history: tuple[AgentHistoryItem, ...] = ()
         # check whether returned final answer
@@ -125,6 +133,33 @@ class LangChainAgentAdapter(AgentAdapter):
                 "in its original order, with feedback."
             )
 
+    def _record_new_feedback(
+        self,
+        *,
+        history: tuple[AgentHistoryItem, ...],
+        step: int,
+    ) -> None:
+        """ record each validated feedback's source fingerprint once.
+
+        """
+        for index in range(0, len(history), 2):
+            feedback = history[index + 1]
+            call_id = feedback.call_id
+
+            if call_id in self._feedback_fingerprints:
+                continue
+
+            content = serialize_tool_feedback(feedback)
+            fingerprint = fingerprint_tool_message(call_id, content)
+
+            event = ToolFeedbackPrepared(
+                run_id = self._run_id,
+                step = step,
+                fingerprint = fingerprint,
+            )
+
+            self._audit_recorder.write(event)
+            self._feedback_fingerprints[call_id] = fingerprint
 
     async def next_action(
         self,
@@ -158,21 +193,27 @@ class LangChainAgentAdapter(AgentAdapter):
             )
 
         self._validate_history(task=task, history=history)
-        messages = build_messages(
-            system_prompt=self._system_prompt,
-            task=task,
-            history=history,
-            responses=self._responses,
-        )
 
-        self._history = history
-
-        if self._task is None:
-            self._task = task
+        # every round generates one tool call mostly
+        step = len(history) // 2 + 1
 
         self._in_flight = True
 
         try:
+            self._record_new_feedback(history=history, step=step)
+
+            messages = build_messages(
+                system_prompt=self._system_prompt,
+                task=task,
+                history=history,
+                responses=self._responses,
+            )
+
+            self._history = history
+
+            if self._task is None:
+                self._task = task
+
             response = await self._model.ainvoke(messages)
 
             if not isinstance(response, AIMessage):

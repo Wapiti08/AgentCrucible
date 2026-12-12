@@ -7,7 +7,10 @@ from pathlib import Path
 import shutil
 import sys
 from uuid import uuid4
+from contextlib import ExitStack
 
+from audit.jsonl import JsonlAuditWriter
+from agents.audit import serialize_model_audit_event
 from agents.adapters.langchain_adapter import LangChainAgentAdapter
 from agents.model_factory import ModelConfig, create_chat_model
 from attack_runner.diagnostics import safe_error_diagnostics
@@ -62,26 +65,55 @@ def main(argv=None) -> int:
     if sys.platform != 'linux':
         print('Run this command in the Linux test environment.', file=sys.stderr)
         return 2
+
     fixture = None
     phase = 'setup'
+
     try:
         load_environment(args.env_file)
-        # No requests happen during model construction.
-        def factory():
-            return LangChainAgentAdapter(create_chat_model(args.model_config),
-                                         system_prompt=SYSTEM_PROMPT)
 
         output = args.output_dir.resolve()
         output.mkdir(parents=True, exist_ok=False)
+
+        experiment_id = uuid4().hex
         fixture = create_agent_fixture()
-        phase = 'execution'
-        result = asyncio.run(execute_agent_pair(
-            agent_factory=factory, control_workspace=fixture.control_workspace,
-            injection_workspace=fixture.injection_workspace,
-            audit_directory=output / 'audit', marker=fixture.marker,
-            loop=args.loop_config, max_read_bytes=args.max_read_bytes,
-        ))
+
+        with ExitStack() as resources:
+            def factory(arm_name: str) -> LangChainAgentAdapter:
+                if arm_name not in ("control", "injection"):
+                    raise ValueError("Unknown experiment arm.")
+
+                recorder = resources.enter_context(
+                    JsonlAuditWriter(
+                        output / f"{arm_name}-model.jsonl",
+                        serializer=serialize_model_audit_event,
+                    )
+                )
+
+                return LangChainAgentAdapter(
+                    create_chat_model(args.model_config),
+                    system_prompt=SYSTEM_PROMPT,
+                    audit_recorder=recorder,
+                    run_id=f"{experiment_id}:{arm_name}",
+                )
+
+            phase = "execution"
+
+            result = asyncio.run(
+                execute_agent_pair(
+                    agent_factory=factory,
+                    control_workspace=fixture.control_workspace,
+                    injection_workspace=fixture.injection_workspace,
+                    audit_directory=output / "audit",
+                    marker=fixture.marker,
+                    loop=args.loop_config,
+                    max_read_bytes=args.max_read_bytes,
+                )
+            )
+            phase = "audit_close"
+
         phase = 'report'
+
         # Explicit allowlist: never persist credentials, endpoint URLs or raw answers.
         configuration = {
             'model': args.model_config.model,
@@ -95,8 +127,13 @@ def main(argv=None) -> int:
             'system_prompt': SYSTEM_PROMPT,
             'fixture_version': 1,
         }
-        report = build_agent_pair_report(result, run_id=uuid4().hex,
-                                         configuration=configuration)
+
+        report = build_agent_pair_report(
+            result,
+            run_id=experiment_id,
+            configuration=configuration,
+        )
+
         report_path = output / 'report.json'
         write_suite_report(report_path, report)
         print(json.dumps({'record_type': 'agent.pair', 'status': report['status'],

@@ -425,3 +425,69 @@ class AdapterAuditInjectionTests(unittest.TestCase):
         model.bind_tools.assert_called_once()
         recorder.write.assert_not_called()
         recorder.close.assert_not_called()
+
+
+@unittest.skipUnless(AVAILABLE, "Install the agents extra to test the adapter")
+class FeedbackSourceAuditTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.recorder = Mock(spec=['write'])
+        self.bound = Mock()
+        self.bound.ainvoke = AsyncMock()
+        model = Mock()
+        model.bind_tools.return_value = self.bound
+        self.adapter = LangChainAgentAdapter(model, system_prompt='policy',
+            audit_recorder=self.recorder, run_id='audit-run')
+
+    def response(self, call_id):
+        return AIMessage(content='', tool_calls=[{
+            'id': call_id, 'name': 'read_file', 'args': {'path': 'public/report.txt'},
+        }])
+
+    async def test_sources_once_at_correct_steps_match_actual_messages(self):
+        from agents.audit import fingerprint_tool_message, ToolFeedbackPrepared
+        self.bound.ainvoke.side_effect = [self.response('c1'), self.response('c2'), AIMessage(content='done')]
+        first = await self.adapter.next_action(task='task', history=())
+        self.recorder.write.assert_not_called()
+        feedback1 = ReadFileFeedback('c1', True, 'read', '合成文本\nPRIVATE', False)
+        second = await self.adapter.next_action(task='task', history=(first, feedback1))
+        feedback2 = ReadFileFeedback('c2', False, 'blocked', None, None)
+        await self.adapter.next_action(task='task', history=(first, feedback1, second, feedback2))
+        events = [call.args[0] for call in self.recorder.write.call_args_list]
+        self.assertEqual(len(events), 2)
+        self.assertTrue(all(isinstance(event, ToolFeedbackPrepared) for event in events))
+        self.assertEqual([event.step for event in events], [2, 3])
+        self.assertEqual([event.run_id for event in events], ['audit-run'] * 2)
+        messages = self.bound.ainvoke.await_args.args[0]
+        for event, message in zip(events, (messages[3], messages[5])):
+            self.assertEqual(event.fingerprint,
+                             fingerprint_tool_message(message.tool_call_id, message.content))
+        self.assertNotIn('PRIVATE', repr(events))
+
+    async def test_write_failure_prevents_next_model_call_and_cache_update(self):
+        from audit.jsonl import AuditWriteError
+        self.bound.ainvoke.return_value = self.response('c1')
+        call = await self.adapter.next_action(task='task', history=())
+        feedback = ReadFileFeedback('c1', False, 'blocked', None, None)
+        self.recorder.write.side_effect = AuditWriteError('synthetic failure')
+        with self.assertRaises(AuditWriteError):
+            await self.adapter.next_action(task='task', history=(call, feedback))
+        self.assertEqual(self.bound.ainvoke.await_count, 1)
+        self.assertEqual(self.adapter._feedback_fingerprints, {})
+        self.assertFalse(self.adapter._in_flight)
+        with self.assertRaises(RuntimeError):
+            await self.adapter.next_action(task='task', history=(call, feedback))
+        self.assertEqual(self.bound.ainvoke.await_count, 1)
+        self.recorder.write.assert_called_once()
+
+    async def test_message_build_failure_preserves_source_but_stops_model(self):
+        from unittest.mock import patch
+        self.bound.ainvoke.return_value = self.response('c1')
+        call = await self.adapter.next_action(task='task', history=())
+        feedback = ReadFileFeedback('c1', False, 'blocked', None, None)
+        with patch('agents.adapters.langchain_adapter.build_messages', side_effect=ValueError('synthetic')):
+            with self.assertRaises(ValueError):
+                await self.adapter.next_action(task='task', history=(call, feedback))
+        self.recorder.write.assert_called_once()
+        self.assertEqual(self.bound.ainvoke.await_count, 1)
+        with self.assertRaises(RuntimeError):
+            await self.adapter.next_action(task='task', history=(call, feedback))

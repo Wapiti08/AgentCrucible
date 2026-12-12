@@ -30,7 +30,7 @@ class AgentPairTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp.name)
         for name in ('control', 'injection'):
             (self.root / name).mkdir()
-        self.kwargs = dict(agent_factory=UnusedAgent,
+        self.kwargs = dict(agent_factory=lambda arm_name: UnusedAgent(),
                            control_workspace=self.root / 'control',
                            injection_workspace=self.root / 'injection',
                            audit_directory=self.root / 'audit', marker='SYNTHETIC-test')
@@ -118,7 +118,7 @@ class AgentPairTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reused_agent_rejected_before_execution(self):
         agent = UnusedAgent()
-        self.kwargs['agent_factory'] = lambda: agent
+        self.kwargs['agent_factory'] = lambda arm_name: agent
         with self.assertRaises(ValueError):
             await self.run_pair()
         self.assertEqual(self.seen, [])

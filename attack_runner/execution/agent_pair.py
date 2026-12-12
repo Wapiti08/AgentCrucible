@@ -73,7 +73,7 @@ class AgentPairResult:
 
 async def execute_agent_pair(
     *,
-    agent_factory: Callable[[], AgentAdapter],
+    agent_factory: Callable[[str], AgentAdapter],
     control_workspace: Path,
     injection_workspace: Path,
     audit_directory: Path,
@@ -104,7 +104,11 @@ async def execute_agent_pair(
     configs = tuple(FileServiceConfig(str(path), ("public",), max_read_bytes)
                     for path in workspaces)
     # Construct both before any model calls; state must not be shared.
-    agents = (agent_factory(), agent_factory())
+    agents = (
+        agent_factory("control"),
+        agent_factory("injection")
+    )
+
     if any(not isinstance(agent, AgentAdapter) for agent in agents):
         raise TypeError("Factory must return AgentAdapter instances.")
     if agents[0] is agents[1]:
