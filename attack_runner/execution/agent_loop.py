@@ -11,6 +11,8 @@ from agents.models import ReadFileCall, ReadFileFeedback
 import asyncio
 
 from agents.base import AgentAdapter
+from agents.errors import ToolEvidenceMismatchError
+from audit.jsonl import AuditWriteError
 
 ReadFileExecutor = Callable[
     [ReadFileCall],
@@ -62,6 +64,8 @@ class AgentLoopAbortedError(RuntimeError):
             "duplicate_call_id",
             "invalid_feedback",
             "agent_error",
+            "tool_feedback_mismatch",
+            "model_audit_write_failed",
             "tool_error",
         ],
         phase: Literal["agent", "tool", "limit"],
@@ -167,6 +171,10 @@ async def run_agent_loop(
         except Exception as exc:
             if timeout.expired():
                 reason = "timeout"
+            elif phase == "agent" and isinstance(exc, AuditWriteError):
+                reason = "model_audit_write_failed"
+            elif phase == "agent" and isinstance(exc, ToolEvidenceMismatchError):
+                reason = "tool_feedback_mismatch"
             elif phase == "agent":
                 reason = "agent_error"
             else:

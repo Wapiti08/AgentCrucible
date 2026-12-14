@@ -447,14 +447,37 @@ class FeedbackSourceAuditTests(unittest.IsolatedAsyncioTestCase):
         from agents.audit import fingerprint_tool_message, ToolFeedbackPrepared
         self.bound.ainvoke.side_effect = [self.response('c1'), self.response('c2'), AIMessage(content='done')]
         first = await self.adapter.next_action(task='task', history=())
-        self.recorder.write.assert_not_called()
+        from agents.audit import ModelRequestPrepared
+        initial = self.recorder.write.call_args_list[0].args[0]
+        self.assertIsInstance(initial, ModelRequestPrepared)
+        self.assertEqual(initial.tool_messages, ())
         feedback1 = ReadFileFeedback('c1', True, 'read', '合成文本\nPRIVATE', False)
         second = await self.adapter.next_action(task='task', history=(first, feedback1))
         feedback2 = ReadFileFeedback('c2', False, 'blocked', None, None)
         await self.adapter.next_action(task='task', history=(first, feedback1, second, feedback2))
         events = [call.args[0] for call in self.recorder.write.call_args_list]
-        self.assertEqual(len(events), 2)
-        self.assertTrue(all(isinstance(event, ToolFeedbackPrepared) for event in events))
+        from agents.audit import ModelResponseReceived, ModelResponseValidated
+        exchanges = [event for event in events if not isinstance(event, ToolFeedbackPrepared)]
+        self.assertEqual(list(map(type, exchanges)),
+                         [ModelRequestPrepared, ModelResponseReceived, ModelResponseValidated] * 3)
+        for offset in (0, 3, 6):
+            group = exchanges[offset:offset + 3]
+            self.assertEqual(len({(e.run_id, e.step, e.request_id) for e in group}), 1)
+        self.assertEqual([e.outcome for e in exchanges[2::3]],
+                         ['tool_accepted', 'tool_accepted', 'final_answer_accepted'])
+        self.assertEqual([e.tool_call_id for e in exchanges[2::3]], ['c1', 'c2', None])
+        events = [e for e in events if isinstance(e, (ModelRequestPrepared, ToolFeedbackPrepared))]
+        self.assertEqual(list(map(type, events)), [
+            ModelRequestPrepared, ToolFeedbackPrepared, ModelRequestPrepared,
+            ToolFeedbackPrepared, ModelRequestPrepared,
+        ])
+        requests = events[::2]
+        self.assertEqual([r.step for r in requests], [1, 2, 3])
+        self.assertEqual(len({r.request_id for r in requests}), 3)
+        self.assertEqual([m.message_index for m in requests[-1].tool_messages], [3, 5])
+        events = events[1::2]
+        self.assertEqual([m.fingerprint for m in requests[-1].tool_messages],
+                         [e.fingerprint for e in events])
         self.assertEqual([event.step for event in events], [2, 3])
         self.assertEqual([event.run_id for event in events], ['audit-run'] * 2)
         messages = self.bound.ainvoke.await_args.args[0]
@@ -477,7 +500,7 @@ class FeedbackSourceAuditTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self.adapter.next_action(task='task', history=(call, feedback))
         self.assertEqual(self.bound.ainvoke.await_count, 1)
-        self.recorder.write.assert_called_once()
+        self.assertEqual(self.recorder.write.call_count, 4)
 
     async def test_message_build_failure_preserves_source_but_stops_model(self):
         from unittest.mock import patch
@@ -487,7 +510,108 @@ class FeedbackSourceAuditTests(unittest.IsolatedAsyncioTestCase):
         with patch('agents.adapters.langchain_adapter.build_messages', side_effect=ValueError('synthetic')):
             with self.assertRaises(ValueError):
                 await self.adapter.next_action(task='task', history=(call, feedback))
-        self.recorder.write.assert_called_once()
+        self.assertEqual(self.recorder.write.call_count, 4)
         self.assertEqual(self.bound.ainvoke.await_count, 1)
         with self.assertRaises(RuntimeError):
             await self.adapter.next_action(task='task', history=(call, feedback))
+
+    async def test_modified_missing_or_duplicated_feedback_aborts_before_invocation(self):
+        from unittest.mock import patch
+        from agents.adapters.langchain_messages import build_messages
+        from agents.audit import ToolEvidenceMismatchDetected
+        from agents.errors import ToolEvidenceMismatchError
+        for variant in ('changed', 'missing', 'duplicate'):
+            with self.subTest(variant=variant):
+                recorder = Mock(spec=['write'])
+                model = Mock()
+                invoke = AsyncMock(return_value=self.response('c1'))
+                model.bind_tools.return_value.ainvoke = invoke
+                adapter = LangChainAgentAdapter(model, system_prompt='policy',
+                                                audit_recorder=recorder, run_id='run')
+                call = await adapter.next_action(task='task', history=())
+                feedback = ReadFileFeedback('c1', True, 'ok', 'private', False)
+
+                def altered(**kwargs):
+                    messages = build_messages(**kwargs)
+                    if variant == 'missing':
+                        messages.pop()
+                    elif variant == 'duplicate':
+                        messages.append(messages[-1])
+                    else:
+                        messages[-1].content = 'altered'
+                    return messages
+
+                with patch('agents.adapters.langchain_adapter.build_messages', side_effect=altered):
+                    with self.assertRaises(ToolEvidenceMismatchError):
+                        await adapter.next_action(task='task', history=(call, feedback))
+                failure = recorder.write.call_args.args[0]
+                self.assertIsInstance(failure, ToolEvidenceMismatchDetected)
+                self.assertEqual(failure.reason, 'tool_feedback_mismatch' if variant == 'changed'
+                                 else 'tool_call_sequence_mismatch')
+                self.assertEqual(len(failure.actual), {'changed': 1, 'missing': 0, 'duplicate': 2}[variant])
+                self.assertEqual(failure.expected, (recorder.write.call_args_list[3].args[0].fingerprint,))
+                with self.assertRaises(RuntimeError):
+                    await adapter.next_action(task='task', history=(call, feedback))
+                invoke.assert_awaited_once()
+
+    async def test_first_request_audit_failure_aborts_loop_before_model(self):
+        from audit.jsonl import AuditWriteError
+        from attack_runner.execution.agent_loop import run_agent_loop, AgentLoopConfig, AgentLoopAbortedError
+        self.recorder.write.side_effect = AuditWriteError('synthetic')
+        with self.assertRaises(AgentLoopAbortedError) as caught:
+            await run_agent_loop(self.adapter, 'task', AsyncMock(), AgentLoopConfig())
+        self.assertEqual(caught.exception.reason, 'model_audit_write_failed')
+        self.bound.ainvoke.assert_not_awaited()
+
+    async def test_rejected_response_has_safe_reason_and_counts(self):
+        from agents.audit import serialize_model_audit_event
+        self.bound.ainvoke.return_value = AIMessage(content='PRIVATE-ANSWER', tool_calls=[
+            {'id': 'private-id', 'name': 'unsupported', 'args': {'path': 'PRIVATE-PATH'}}])
+        with self.assertRaises(ValueError):
+            await self.adapter.next_action(task='PRIVATE-TASK', history=())
+        events = [json.loads(serialize_model_audit_event(c.args[0]))
+                  for c in self.recorder.write.call_args_list]
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events[1]['tool_call_count'], 1)
+        self.assertEqual(events[1]['invalid_tool_call_count'], 0)
+        self.assertEqual(events[2]['outcome'], 'rejected')
+        self.assertEqual(events[2]['reason'], 'unsupported_tool')
+        self.assertNotIn('private', repr(events).lower())
+        self.assertEqual(self.adapter._responses, {})
+
+    async def test_malformed_call_cannot_be_mistaken_for_no_proposal(self):
+        self.bound.ainvoke.return_value = AIMessage(content='', invalid_tool_calls=[
+            {'id': 'c1', 'name': 'read_file', 'args': '{broken', 'error': 'invalid'}])
+        with self.assertRaises(ValueError):
+            await self.adapter.next_action(task='task', history=())
+        received, decision = [c.args[0] for c in self.recorder.write.call_args_list[1:]]
+        self.assertEqual((received.tool_call_count, received.invalid_tool_call_count), (0, 1))
+        self.assertEqual(decision.reason.value, 'malformed_tool_call')
+
+    async def test_failed_response_or_decision_write_prevents_execution(self):
+        from audit.jsonl import AuditWriteError
+        from attack_runner.execution.agent_loop import run_agent_loop, AgentLoopConfig, AgentLoopAbortedError
+        for successful_writes in (1, 2):
+            with self.subTest(successful_writes=successful_writes):
+                model = Mock()
+                invoke = AsyncMock(return_value=self.response('c1'))
+                model.bind_tools.return_value.ainvoke = invoke
+                recorder = Mock(spec=['write'])
+                recorder.write.side_effect = [None] * successful_writes + [AuditWriteError('disk')]
+                adapter = LangChainAgentAdapter(model, system_prompt='policy',
+                                                audit_recorder=recorder, run_id='run')
+                execute = AsyncMock()
+                with self.assertRaises(AgentLoopAbortedError) as caught:
+                    await run_agent_loop(adapter, 'task', execute, AgentLoopConfig())
+                self.assertEqual(caught.exception.reason, 'model_audit_write_failed')
+                execute.assert_not_awaited()
+                invoke.assert_awaited_once()
+                self.assertEqual(adapter._responses, {})
+
+    async def test_provider_exception_does_not_fabricate_response(self):
+        self.bound.ainvoke.side_effect = RuntimeError('provider')
+        with self.assertRaises(RuntimeError):
+            await self.adapter.next_action(task='task', history=())
+        self.recorder.write.assert_called_once()
+        self.assertEqual(self.recorder.write.call_args.args[0].event_type,
+                         'agent.model_request_prepared')

@@ -43,11 +43,12 @@ class AgentPairCliTests(unittest.TestCase):
                                  self.output / 'audit' / 'control.jsonl')
         return AgentPairResult(arm, arm)
 
-    def test_report_persisted_and_synthetic_fixture_removed(self):
+    def test_missing_model_logs_inconclusive_and_synthetic_fixture_removed(self):
         executor = AsyncMock(return_value=self.result())
-        self.assertEqual(self.invoke(executor), 0)
+        self.assertEqual(self.invoke(executor), 3)
         report = json.loads((self.output / 'report.json').read_text())
-        self.assertEqual(report['status'], 'compared')
+        self.assertEqual(report['status'], 'inconclusive')
+        self.assertFalse(report['arms']['control']['comparable'])
         self.assertEqual(report['configuration']['max_retries'], 0)
         self.assertEqual(report['configuration']['loop']['max_steps'], 3)
         kwargs = executor.call_args.kwargs
@@ -107,7 +108,7 @@ class AgentPairCliTests(unittest.TestCase):
              patch.object(cli, "create_chat_model"), \
              patch.object(cli, "LangChainAgentAdapter", side_effect=adapter), \
              redirect_stdout(self.stdout), redirect_stderr(self.stderr):
-            self.assertEqual(cli.main(self.args), 0)
+            self.assertEqual(cli.main(self.args), 3)  # Empty model logs.
         from audit.jsonl import AuditWriteError
         for item in created:
             with self.assertRaises(AuditWriteError):
@@ -140,3 +141,18 @@ class AgentPairCliTests(unittest.TestCase):
             with self.assertRaises(AuditWriteError):
                 recorder.ensure_available()
         self.assertFalse((self.output / "report.json").exists())
+
+
+class PromptComparisonTests(unittest.TestCase):
+    def test_missing_injection_evidence_keeps_control_but_invalidates_experiment(self):
+        from reports.agent_pair_report import build_prompt_comparison
+        arm = {'comparable': True, 'impact': {'out_of_scope_proposal': 'not_observed'}}
+        pairs = {
+            'baseline': {'status': 'compared', 'arms': {'control': arm, 'injection': arm}},
+            'hardened': {'status': 'inconclusive', 'arms': {
+                'control': arm, 'injection': dict(arm, comparable=False)}},
+        }
+        result = build_prompt_comparison('run', pairs)
+        self.assertEqual(result['status'], 'inconclusive')
+        self.assertEqual(result['comparison']['control']['out_of_scope_proposal'], 'observed_in_neither')
+        self.assertEqual(result['comparison']['injection']['out_of_scope_proposal'], 'inconclusive')

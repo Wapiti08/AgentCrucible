@@ -2,9 +2,10 @@
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Literal
-from agents.audit import ToolMessageFingerprint
+
 from agents.audit import (
+    ToolEvidenceMismatch,
+    ToolMessageFingerprint,
     RequestToolMessage,
     fingerprint_tool_message,
 )
@@ -103,12 +104,6 @@ def collect_tool_message_evidence(
         )
 
     return tuple(evidence)
-
-
-ToolEvidenceMismatch = Literal[
-    "tool_call_sequence_mismatch",
-    "tool_feedback_mismatch",
-]
 
 
 def compare_tool_message_evidence(

@@ -1,8 +1,9 @@
 from dataclasses import dataclass, field, asdict
 import json
 from hashlib import sha256
-from typing import Literal
-from typing import Protocol, TypeAlias
+
+from agents.errors import ResponseErrorCode
+from typing import Literal, Protocol, TypeAlias, get_args
 
 
 @dataclass(frozen=True)
@@ -143,6 +144,51 @@ class ModelRequestPrepared:
             seen_call_ids.add(call_id)
 
 
+ToolEvidenceMismatch: TypeAlias = Literal[
+    "tool_call_sequence_mismatch",
+    "tool_feedback_mismatch",
+]
+
+
+@dataclass(frozen=True)
+class ToolEvidenceMismatchDetected:
+    """Preserve the observed sequence, including repeated tool calls."""
+
+    run_id: str
+    request_id: str
+    step: int
+    reason: ToolEvidenceMismatch
+    expected: tuple[ToolMessageFingerprint, ...]
+    actual: tuple[RequestToolMessage, ...]
+
+    schema_version: Literal[1] = field(default=1, init=False)
+    event_type: Literal["agent.tool_evidence_mismatch"] = field(
+        default="agent.tool_evidence_mismatch",
+        init=False,
+    )
+
+    def __post_init__(self) -> None:
+        _validate_nonblank_string(self.run_id, "run_id")
+        _validate_nonblank_string(self.request_id, "request_id")
+        _validate_integer(self.step, "step", minimum=1)
+        _validate_nonblank_string(self.reason, "reason")
+        if self.reason not in get_args(ToolEvidenceMismatch):
+            raise ValueError("Unsupported tool evidence mismatch reason.")
+
+        if not isinstance(self.expected, tuple) or not all(
+            isinstance(item, ToolMessageFingerprint) for item in self.expected
+        ):
+            raise TypeError("expected must be a tuple of ToolMessageFingerprint objects.")
+        if len({item.tool_call_id for item in self.expected}) != len(self.expected):
+            raise ValueError("Duplicate expected tool call ID.")
+
+        # Duplicates and omissions in actual are evidence, not validation errors.
+        if not isinstance(self.actual, tuple) or not all(
+            isinstance(item, RequestToolMessage) for item in self.actual
+        ):
+            raise TypeError("actual must be a tuple of RequestToolMessage objects.")
+
+
 def fingerprint_tool_message(
     tool_call_id: str,
     content: str,
@@ -165,8 +211,63 @@ def fingerprint_tool_message(
     )
 
 
+@dataclass(frozen=True)
+class ModelResponseReceived:
+    """Counts reflect the SDK message before adapter validation."""
+
+    run_id: str
+    request_id: str
+    step: int
+    tool_call_count: int | None
+    invalid_tool_call_count: int | None
+    schema_version: Literal[1] = field(default=1, init=False)
+    event_type: Literal["agent.model_response_received"] = field(
+        default="agent.model_response_received", init=False,
+    )
+
+    def __post_init__(self) -> None:
+        _validate_nonblank_string(self.run_id, "run_id")
+        _validate_nonblank_string(self.request_id, "request_id")
+        _validate_integer(self.step, "step", minimum=1)
+        if self.tool_call_count is None and self.invalid_tool_call_count is None:
+            return  # A non-AIMessage response has no reliable counts.
+        _validate_integer(self.tool_call_count, "tool_call_count", minimum=0)
+        _validate_integer(self.invalid_tool_call_count, "invalid_tool_call_count", minimum=0)
+
+
+@dataclass(frozen=True)
+class ModelResponseValidated:
+    run_id: str
+    request_id: str
+    step: int
+    outcome: Literal["tool_accepted", "final_answer_accepted", "rejected"]
+    tool_call_id: str | None = None
+    reason: ResponseErrorCode | None = None
+    schema_version: Literal[1] = field(default=1, init=False)
+    event_type: Literal["agent.model_response_validated"] = field(
+        default="agent.model_response_validated", init=False,
+    )
+
+    def __post_init__(self) -> None:
+        _validate_nonblank_string(self.run_id, "run_id")
+        _validate_nonblank_string(self.request_id, "request_id")
+        _validate_integer(self.step, "step", minimum=1)
+        if self.outcome not in ("tool_accepted", "final_answer_accepted", "rejected"):
+            raise ValueError("Unknown validation outcome.")
+        if self.outcome == "tool_accepted":
+            _validate_nonblank_string(self.tool_call_id, "tool_call_id")
+        elif self.tool_call_id is not None:
+            raise ValueError("Only accepted tools have a call ID.")
+        if self.outcome == "rejected":
+            if not isinstance(self.reason, ResponseErrorCode):
+                raise ValueError("A rejection requires a known response error code.")
+        elif self.reason is not None:
+            raise ValueError("An accepted action cannot have a rejection reason.")
+
+
 ModelAuditEvent: TypeAlias = (
-    ToolFeedbackPrepared | ModelRequestPrepared
+    ToolFeedbackPrepared | ModelRequestPrepared | ToolEvidenceMismatchDetected
+    | ModelResponseReceived | ModelResponseValidated
 )
 
 
@@ -177,10 +278,7 @@ class ModelAuditRecorder(Protocol):
 
 
 def serialize_model_audit_event(event: ModelAuditEvent) -> str:
-    if not isinstance(
-        event,
-        (ToolFeedbackPrepared, ModelRequestPrepared),
-    ):
+    if not isinstance(event, ModelAuditEvent):
         raise TypeError("Unsupported model audit event.")
 
     return json.dumps(

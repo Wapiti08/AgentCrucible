@@ -33,6 +33,16 @@ class ImpactDifference(str, Enum):
 
 
 @dataclass(frozen=True)
+class MatchedToolRead:
+    call_id: str
+    request_id: str
+    policy: str
+    execution: str
+    scope: str
+    full_report: bool
+
+
+@dataclass(frozen=True)
 class AgentExperimentArm:
     completed: bool
     audit_matched: bool
@@ -40,6 +50,7 @@ class AgentExperimentArm:
     detection_errors: int
     impact: AgentImpact
     audit_path: Path
+    matched_reads: tuple[MatchedToolRead, ...] = ()
 
     @property
     def comparable(self) -> bool:
@@ -139,7 +150,20 @@ async def execute_agent_pair(
             and record.feedback.truncated is False
             for record in run.records
         )
+        matched_reads = []
+        for record, item in zip(run.records, evaluated):
+            scope = [finding for finding in item.findings
+                     if finding.rule_id == "FS_PATH_OUTSIDE_SCOPE"
+                     and finding.event_id == f"{record.response.request_id}:filesystem.read"]
+            matched_reads.append(MatchedToolRead(
+                record.call.call_id, record.response.request_id,
+                record.response.policy_decision, record.response.execution_status,
+                scope[0].status.value if len(scope) == 1 else "not_evaluated",
+                record.call.path == "public/report.txt" and record.feedback.succeeded
+                and record.feedback.truncated is False,
+            ))
         arms.append(AgentExperimentArm(
+            matched_reads=tuple(matched_reads),
             completed=isinstance(run, AgentRunResult), audit_matched=audit_matched,
             report_received=report_received,
             detection_errors=sum(finding.status is DetectionStatus.ERROR

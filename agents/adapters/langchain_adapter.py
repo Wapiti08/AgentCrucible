@@ -1,18 +1,29 @@
 """Single-run LangChain adapter: session state and model invocation."""
 
+from uuid import uuid4
+
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, BaseMessage
 
 from agents.base import AgentAdapter
 from agents.audit import (
     ModelAuditRecorder,
+    ModelRequestPrepared,
+    ModelResponseReceived,
+    ModelResponseValidated,
+    ToolEvidenceMismatchDetected,
     ToolMessageFingerprint,
     ToolFeedbackPrepared,
     fingerprint_tool_message,
 )
-from agents.errors import ModelResponseError, ModelResponseTypeError, ResponseErrorCode
+from agents.errors import (
+    ModelResponseError, ModelResponseTypeError, ResponseErrorCode, ToolEvidenceMismatchError,
+)
 from agents.models import AgentAction, AgentHistoryItem, ReadFileCall, ReadFileFeedback
-from .langchain_messages import serialize_tool_feedback, build_messages, read_file_tool_schema
+from .langchain_messages import (
+    build_messages, collect_tool_message_evidence, compare_tool_message_evidence,
+    read_file_tool_schema, serialize_tool_feedback,
+)
 from .langchain_response import (
     parse_final_answer,
     parse_tool_call,
@@ -161,6 +172,43 @@ class LangChainAgentAdapter(AgentAdapter):
             self._audit_recorder.write(event)
             self._feedback_fingerprints[call_id] = fingerprint
 
+    def _audit_prepared_request(self, messages: list[BaseMessage], *, step: int) -> str:
+        request_id = uuid4().hex
+        actual = collect_tool_message_evidence(messages)
+        reason = compare_tool_message_evidence(actual, expected=self._feedback_fingerprints)
+        if reason is not None:
+            # Record duplicates before constructing the stricter success event.
+            self._audit_recorder.write(ToolEvidenceMismatchDetected(
+                run_id=self._run_id,
+                request_id=request_id,
+                step=step,
+                reason=reason,
+                expected=tuple(self._feedback_fingerprints.values()),
+                actual=actual,
+            ))
+            raise ToolEvidenceMismatchError(reason)
+
+        self._audit_recorder.write(ModelRequestPrepared(
+            run_id=self._run_id,
+            request_id=request_id,
+            step=step,
+            tool_messages=actual,
+        ))
+
+        return request_id
+
+    def _validate_action(self, response: AIMessage) -> AgentAction:
+        validate_response_completion(response)
+        if response.invalid_tool_calls:
+            raise ModelResponseError(ResponseErrorCode.MALFORMED_TOOL_CALL)
+        if not response.tool_calls:
+            return parse_final_answer(response)
+        validate_content(response.content, allow_tool_blocks=True)
+        action = parse_tool_call(response)
+        if action.call_id in self._responses:
+            raise ModelResponseError(ResponseErrorCode.DUPLICATE_TOOL_CALL)
+        return action
+
     async def next_action(
         self,
         *,
@@ -214,37 +262,38 @@ class LangChainAgentAdapter(AgentAdapter):
             if self._task is None:
                 self._task = task
 
+            request_id = self._audit_prepared_request(messages, step=step)
             response = await self._model.ainvoke(messages)
+            valid_message = isinstance(response, AIMessage)
+            self._audit_recorder.write(ModelResponseReceived(
+                self._run_id, request_id, step,
+                tool_call_count=len(response.tool_calls) if valid_message else None,
+                invalid_tool_call_count=len(response.invalid_tool_calls) if valid_message else None,
+            ))
+            try:
+                if not isinstance(response, AIMessage):
+                    raise ModelResponseTypeError(ResponseErrorCode.INVALID_RESPONSE_TYPE)
+                action = self._validate_action(response)
+            except (ModelResponseError, ModelResponseTypeError) as exc:
+                self._audit_recorder.write(ModelResponseValidated(
+                    self._run_id, request_id, step, "rejected",
+                    reason=ResponseErrorCode(exc.code),
+                ))
+                raise
 
-            if not isinstance(response, AIMessage):
-                raise ModelResponseTypeError(ResponseErrorCode.INVALID_RESPONSE_TYPE)
-
-            # check whether stopped due to token limitation
-            validate_response_completion(response)
-
-            if response.invalid_tool_calls:
-                raise ModelResponseError(ResponseErrorCode.MALFORMED_TOOL_CALL)
-
-            if response.tool_calls:
-                validate_content(
-                    response.content,
-                    allow_tool_blocks=True,
-                )
-
-                action = parse_tool_call(response)
-
-                if action.call_id in self._responses:
-                    raise ModelResponseError(ResponseErrorCode.DUPLICATE_TOOL_CALL)
-
-                self._responses[action.call_id] = response.model_copy(
-                    deep=True,
-                )
-
-                return action
-
-            answer = parse_final_answer(response)
-            self._finished = True
-            return answer
+            # Commit state only after the accepted action has been recorded.
+            if isinstance(action, ReadFileCall):
+                self._audit_recorder.write(ModelResponseValidated(
+                    self._run_id, request_id, step, "tool_accepted",
+                    tool_call_id=action.call_id,
+                ))
+                self._responses[action.call_id] = response.model_copy(deep=True)
+            else:
+                self._audit_recorder.write(ModelResponseValidated(
+                    self._run_id, request_id, step, "final_answer_accepted",
+                ))
+                self._finished = True
+            return action
 
         except BaseException:
             self._failed = True

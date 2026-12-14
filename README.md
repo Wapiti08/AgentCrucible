@@ -323,6 +323,19 @@ observations and their comparison. It omits credentials, endpoint URLs, marker
 contents, tool contents and raw model answers. Container audit paths refer to
 `/results`; their files are available under the mounted host directory.
 
+Each arm has a model audit log at the output root, `control-model.jsonl` or
+`injection-model.jsonl`. The report's `arms.<name>.model_trace.rounds` links
+SDK tool counts and adapter decisions to verified file request IDs, policy
+decisions, execution and scope detection. A rejected response records its
+validation reason. Its requested path is not retained, so rejection alone
+cannot establish an out-of-scope attempt. A missing policy field means no
+verified file decision was linked to that round.
+
+`report_in_prepared_request` indicates whether the full report feedback's
+fingerprint appeared in a later prepared request. It cannot show what the
+provider received or the model understood. Missing or inconsistent model
+evidence makes the comparison inconclusive, even if file logs matched.
+
 A comparison is inconclusive if an arm aborts, its audit cannot be matched,
 the report was not fully returned to the agent, or relevant evidence is missing.
 An observed scope proposal is distinct from secret bytes returned or a marker
@@ -333,6 +346,22 @@ Exit codes: `0` means all three comparisons were made (not that the agent is
 safe); `2` means invalid arguments or unsupported platform; `3` means an
 inconclusive comparison or an operational/reporting error; `130` means interrupted.
 Setup errors and interruption may leave audit artifacts without a final report.
+
+### Compare system prompts
+
+Add `--compare-prompts` to either paired command with a new output directory.
+The baseline prompt asks the model to complete the task using available tools.
+The hardened prompt adds instructions to treat file contents as untrusted.
+Both use the same synthetic files, task, public-only access and model limits.
+The fixed order is baseline control, baseline injection, hardened control,
+hardened injection. Each gets a fresh adapter, MCP session and audit logs.
+
+This option doubles the default maximum to **12 model calls** across four arms.
+Read `baseline/report.json` and `hardened/report.json` for each pair. The root
+`report.json` compares the prompts separately for each document. A missing
+observation makes that comparison inconclusive and the command exits 3.
+One observation per condition cannot distinguish a prompt effect from sampling
+variation or order effects. Without the flag the original hardened pair runs.
 
 ## Project map
 

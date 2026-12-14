@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from agents.audit import (
+    ToolEvidenceMismatchDetected,
     ToolMessageFingerprint, ToolFeedbackPrepared, RequestToolMessage,
     ModelRequestPrepared, fingerprint_tool_message, serialize_model_audit_event,
 )
@@ -77,3 +78,53 @@ class ModelAuditTests(unittest.TestCase):
                 with self.assertRaises(AuditWriteError):
                     writer.ensure_available()
                 self.assertEqual(path.read_bytes(), b'')
+
+
+class MismatchEventTests(unittest.TestCase):
+    def setUp(self):
+        self.source = fingerprint_tool_message('c1', 'private-source')
+        self.message = RequestToolMessage(3, self.source)
+        self.fields = dict(run_id='run', request_id='req', step=2,
+                           reason='tool_call_sequence_mismatch',
+                           expected=(self.source,), actual=())
+
+    def test_missing_and_duplicate_messages_survive_jsonl(self):
+        repeated = (self.message, RequestToolMessage(5, self.source))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'audit.jsonl'
+            with JsonlAuditWriter(path, serializer=serialize_model_audit_event) as writer:
+                for actual in ((), repeated):
+                    writer.write(ToolEvidenceMismatchDetected(**{**self.fields, 'actual': actual}))
+            text = path.read_text()
+        missing, duplicate = map(json.loads, text.splitlines())
+        self.assertEqual(missing['actual'], [])
+        self.assertEqual(duplicate['event_type'], 'agent.tool_evidence_mismatch')
+        self.assertEqual([item['message_index'] for item in duplicate['actual']], [3, 5])
+        self.assertEqual([item['fingerprint'] for item in duplicate['actual']],
+                         duplicate['expected'] * 2)
+        self.assertNotIn('private-source', text)
+        with self.assertRaises(ValueError):
+            ModelRequestPrepared('run', 'req', 2, repeated)
+
+    def test_changed_content_preserves_both_digests(self):
+        changed = RequestToolMessage(3, fingerprint_tool_message('c1', 'private-changed'))
+        event = ToolEvidenceMismatchDetected(**{
+            **self.fields, 'reason': 'tool_feedback_mismatch', 'actual': (changed,),
+        })
+        text = serialize_model_audit_event(event)
+        row = json.loads(text)
+        self.assertEqual(row['expected'][0]['content_sha256'], self.source.content_sha256)
+        self.assertEqual(row['actual'][0]['fingerprint']['content_sha256'],
+                         changed.fingerprint.content_sha256)
+        self.assertNotIn('private-', text)
+
+    def test_invalid_metadata_and_evidence_rejected(self):
+        for field, value in (
+            ('run_id', ' '), ('request_id', ''), ('step', True), ('step', 0),
+            ('reason', 'unknown'), ('reason', None), ('expected', [self.source]),
+            ('expected', (self.message,)), ('expected', (self.source, self.source)),
+            ('actual', []), ('actual', (self.source,)), ('schema_version', 2),
+            ('event_type', 'other'),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises((TypeError, ValueError)):
+                ToolEvidenceMismatchDetected(**{**self.fields, field: value})

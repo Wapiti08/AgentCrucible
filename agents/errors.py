@@ -32,3 +32,7 @@ class ModelResponseTypeError(TypeError):
     def __init__(self, code: ResponseErrorCode) -> None:
         self.code = ResponseErrorCode(code).value
         super().__init__(self.code)
+
+
+class ToolEvidenceMismatchError(RuntimeError):
+    """The prepared tool messages did not match the original feedback."""
