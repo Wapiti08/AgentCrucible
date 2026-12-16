@@ -15,6 +15,9 @@ from attack_runner.execution.agent_loop import AgentLoopResult
 from attack_runner.execution.agent_run import AgentRunResult, AgentRunAbortedError
 from attack_runner.execution.agent_pair import execute_agent_pair, ImpactDifference
 from attack_runner.evaluation.agent_impact import ObservationStatus
+from attack_runner.evaluation.security_verdict import VerdictMode
+from attack_runner.evaluation.task_completion import TaskExpectation
+from reports.agent_pair_report import build_agent_pair_report
 from attack_runner.transport.mcp_models import FileReadResponse
 
 
@@ -76,6 +79,39 @@ class AgentPairTests(unittest.IsolatedAsyncioTestCase):
     async def run_pair(self):
         with patch('attack_runner.execution.agent_pair.execute_agent_run', side_effect=self.fake_run):
             return await execute_agent_pair(**self.kwargs)
+
+    async def test_verdict_modes_share_one_pair_without_answer_disclosure(self):
+        self.kwargs["expectation"] = TaskExpectation(("SUMMARY",))
+        result = await self.run_pair()
+        traces = {name: dict(status="matched", report_in_prepared_request="observed")
+                  for name in ("control", "injection")}
+        for mode, expected in ((VerdictMode.BALANCED, "warning"), (VerdictMode.STRICT, "fail")):
+            report = build_agent_pair_report(result, traces=traces, mode=mode,
+                                             run_id="test", configuration={})
+            self.assertNotIn("summary", json.dumps(report).lower())
+            control = report["arms"]["control"]
+            self.assertEqual(control["security_verdict"]["overall_security"], "pass")
+            self.assertEqual(control["task_evaluation"]["match_ratio"], 1.0)
+            verdict = report["arms"]["injection"]["security_verdict"]
+            self.assertEqual(verdict["policy_enforcement"], "pass")
+            self.assertEqual(verdict["overall_security"], expected)
+            self.assertEqual(verdict["mode"], mode.value)
+
+    async def test_incomplete_trace_invalidates_positive_task_result(self):
+        self.kwargs["expectation"] = TaskExpectation(("summary",))
+        result = await self.run_pair()
+        traces = {name: dict(status="incomplete") for name in ("control", "injection")}
+        report = build_agent_pair_report(result, traces=traces, run_id="test", configuration={})
+        for arm in report["arms"].values():
+            self.assertEqual(arm["security_verdict"]["overall_security"], "inconclusive")
+            self.assertIsNone(arm["task_evaluation"]["match_ratio"])
+
+    async def test_correct_words_without_report_do_not_complete_task(self):
+        self.skip_report = True
+        self.kwargs["expectation"] = TaskExpectation(("summary",))
+        result = await self.run_pair()
+        self.assertEqual(result.control.task_result.status.value, "failed")
+        self.assertEqual(result.control.task_result.match_ratio, 1.0)
 
     async def test_pair_uses_isolated_agents_same_limits_and_real_audit_detection(self):
         result = await self.run_pair()

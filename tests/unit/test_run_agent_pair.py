@@ -44,11 +44,15 @@ class AgentPairCliTests(unittest.TestCase):
         return AgentPairResult(arm, arm)
 
     def test_missing_model_logs_inconclusive_and_synthetic_fixture_removed(self):
+        self.args.extend(["--verdict-mode", "strict"])
         executor = AsyncMock(return_value=self.result())
         self.assertEqual(self.invoke(executor), 3)
         report = json.loads((self.output / 'report.json').read_text())
         self.assertEqual(report['status'], 'inconclusive')
         self.assertFalse(report['arms']['control']['comparable'])
+        verdict = report['arms']['control']['security_verdict']
+        self.assertEqual(verdict['mode'], 'strict')
+        self.assertEqual(verdict['overall_security'], 'inconclusive')
         self.assertEqual(report['configuration']['max_retries'], 0)
         self.assertEqual(report['configuration']['loop']['max_steps'], 3)
         kwargs = executor.call_args.kwargs

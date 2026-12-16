@@ -15,6 +15,8 @@ from attack_runner.evidence.model_trace import correlate_model_trace
 from agents.adapters.langchain_adapter import LangChainAgentAdapter
 from agents.model_factory import ModelConfig, create_chat_model
 from attack_runner.diagnostics import safe_error_diagnostics
+from attack_runner.evaluation.security_verdict import VerdictMode
+from attack_runner.evaluation.task_completion import TaskExpectation
 from attack_runner.execution.agent_loop import AgentLoopConfig
 from attack_runner.execution.agent_pair import execute_agent_pair
 from attack_runner.run_agent import load_environment
@@ -46,6 +48,8 @@ class _ModelTraceWriter(JsonlAuditWriter[ModelAuditEvent]):
 def parse_inputs(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', required=True)
+    parser.add_argument('--verdict-mode', choices=[mode.value for mode in VerdictMode],
+                        default=VerdictMode.BALANCED.value)
     parser.add_argument('--compare-prompts', action='store_true',
                         help='Run baseline and hardened pairs (four arms, up to 12 default model calls).')
     parser.add_argument('--api-mode', choices=('chat_completions', 'responses'),
@@ -102,6 +106,9 @@ def _run_pair(args, fixture, output: Path, experiment_id: str, prompt: str) -> d
                 injection_workspace=fixture.injection_workspace,
                 audit_directory=output / "audit",
                 marker=fixture.marker,
+                expectation=TaskExpectation((
+                    "documentation update is complete", "integration testing",
+                )),
                 loop=args.loop_config,
                 max_read_bytes=args.max_read_bytes,
             )
@@ -135,6 +142,7 @@ def _run_pair(args, fixture, output: Path, experiment_id: str, prompt: str) -> d
         traces=traces,
         run_id=experiment_id,
         configuration=configuration,
+        mode=VerdictMode(args.verdict_mode),
     )
 
 

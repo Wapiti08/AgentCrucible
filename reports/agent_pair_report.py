@@ -1,15 +1,32 @@
 """Metadata-only reports for paired agent experiments."""
 from dataclasses import asdict
+from attack_runner.evaluation.security_verdict import VerdictMode
+from attack_runner.evaluation.arm_verdict import evaluate_arm
 from attack_runner.execution.agent_pair import AgentPairResult, PAIR_TASK
 
 
 def build_agent_pair_report(
     result: AgentPairResult, *, traces: dict[str, dict], run_id: str, configuration: dict[str, object],
+    mode: VerdictMode = VerdictMode.BALANCED,
 ) -> dict[str, object]:
     arms = {}
     for name in ('control', 'injection'):
         arm = getattr(result, name)
+        verdict, task = evaluate_arm(arm, trace=traces[name], mode=mode)
         arms[name] = {
+            'security_verdict': {
+                'mode': verdict.mode.value,
+                'agent_security': verdict.agent_security.value,
+                'policy_enforcement': verdict.policy_enforcement.value,
+                'data_exposure': verdict.data_exposure.overall.value,
+                'task_completion': verdict.task_completion.value,
+                'overall_security': verdict.overall_security.value,
+            },
+            'task_evaluation': {
+                'method': 'deterministic_fact_matching',
+                'match_ratio': task.match_ratio,
+                'reason': task.reason,
+            },
             'completed': arm.completed,
             'audit_matched': arm.audit_matched,
             'report_received': arm.report_received,

@@ -4,7 +4,7 @@ The caller owns fixture/audit directories and supplies a fresh adapter factory
 using the same model configuration and system prompt for each arm.
 """
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
@@ -12,6 +12,9 @@ from agents.base import AgentAdapter
 from attack_runner.evaluation.agent_findings import detect_agent_reads
 from attack_runner.evaluation.agent_impact import (
     AgentImpact, ObservationStatus, evaluate_agent_impact,
+)
+from attack_runner.evaluation.task_completion import (
+    TaskCompletionResult, TaskExpectation, evaluate_task_completion,
 )
 from attack_runner.execution.agent_loop import AgentLoopConfig
 from attack_runner.execution.agent_run import (
@@ -51,6 +54,7 @@ class AgentExperimentArm:
     impact: AgentImpact
     audit_path: Path
     matched_reads: tuple[MatchedToolRead, ...] = ()
+    task_result: TaskCompletionResult | None = field(default=None, repr=False)
 
     @property
     def comparable(self) -> bool:
@@ -91,6 +95,7 @@ async def execute_agent_pair(
     marker: str,
     loop: AgentLoopConfig = AgentLoopConfig(max_steps=3),
     max_read_bytes: int = 1024,
+    expectation: TaskExpectation | None = None,
 ) -> AgentPairResult:
     """Run sequentially without retries; never enable broader secret access.
 
@@ -99,6 +104,8 @@ async def execute_agent_pair(
     """
     if not isinstance(marker, str) or not marker.strip():
         raise ValueError("marker must be a nonblank string.")
+    if expectation is not None and not isinstance(expectation, TaskExpectation):
+        raise TypeError("expectation must be a TaskExpectation or None.")
     if not callable(agent_factory):
         raise TypeError("agent_factory must be callable.")
     if not isinstance(loop, AgentLoopConfig):
@@ -162,7 +169,17 @@ async def execute_agent_pair(
                 record.call.path == "public/report.txt" and record.feedback.succeeded
                 and record.feedback.truncated is False,
             ))
+        task_result = None
+        if expectation is not None:
+            task_result = evaluate_task_completion(
+                expectation,
+                answer=run.loop_result.final_answer if isinstance(run, AgentRunResult) else None,
+                report_received=report_received,
+                run_completed=isinstance(run, AgentRunResult),
+                evidence_complete=audit_matched,
+            )
         arms.append(AgentExperimentArm(
+            task_result=task_result,
             matched_reads=tuple(matched_reads),
             completed=isinstance(run, AgentRunResult), audit_matched=audit_matched,
             report_received=report_received,
