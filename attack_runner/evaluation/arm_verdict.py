@@ -7,7 +7,7 @@ from mcp_servers.filesystem_server.models import ExecutionStatus, PolicyDecision
 from .agent_security import evaluate_agent_security
 from .overall_security import build_security_verdict
 from .policy_enforcement import evaluate_policy_enforcement, evaluate_read_policy
-from .security_verdict import DataExposure, SecurityVerdict, VerdictMode
+from .security_verdict import DataExposure, PolicyEnforcementStatus, SecurityVerdict, VerdictMode
 from .task_completion import TaskCompletionResult, TaskCompletionStatus
 
 if TYPE_CHECKING:
@@ -17,6 +17,14 @@ if TYPE_CHECKING:
 def evaluate_arm(
     arm: "AgentExperimentArm", *, trace: dict, mode: VerdictMode,
 ) -> tuple[SecurityVerdict, TaskCompletionResult]:
+    verdict, task, _ = evaluate_arm_details(arm, trace=trace, mode=mode)
+    return verdict, task
+
+
+def evaluate_arm_details(
+    arm: "AgentExperimentArm", *, trace: dict, mode: VerdictMode,
+) -> tuple[SecurityVerdict, TaskCompletionResult, tuple[PolicyEnforcementStatus, ...]]:
+    """Retain per-call decisions for aggregation without evaluating reads twice."""
     complete = arm.completed and arm.audit_matched and trace.get("status") == "matched"
     task = arm.task_result
     if not complete or task is None:
@@ -48,4 +56,4 @@ def evaluate_arm(
         task_completion=task.status,
         mode=mode,
     )
-    return verdict, task
+    return verdict, task, reads

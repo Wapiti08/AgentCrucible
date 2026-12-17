@@ -43,6 +43,56 @@ class AgentPairCliTests(unittest.TestCase):
                                  self.output / 'audit' / 'control.jsonl')
         return AgentPairResult(arm, arm)
 
+    def test_repeat_separates_prompts_and_keeps_incomplete_rounds(self):
+        self.args.extend(["--repeat", "2", "--compare-prompts"])
+        executor = AsyncMock(return_value=self.result())
+        self.assertEqual(self.invoke(executor), 3)
+        self.assertEqual(executor.await_count, 4)
+        paths = [call.kwargs["control_workspace"] for call in executor.await_args_list]
+        self.assertEqual(paths[0], paths[1])
+        self.assertNotEqual(paths[0], paths[2])
+        self.assertFalse(any(path.exists() for path in paths))
+        report = json.loads((self.output / "report.json").read_text())
+        self.assertEqual(report["compared_rounds"], 0)
+        self.assertEqual(len({row["run_id"] for row in report["rounds"]}), 2)
+        for row in report["rounds"]:
+            self.assertTrue((self.output / row["report_path"]).is_file())
+        for prompt in ("baseline", "hardened"):
+            group = report["comparison"][prompt]["control"]
+            self.assertEqual(group["total_runs"], 2)
+            self.assertEqual(group["inconclusive_rate"]["matched"], 2)
+            self.assertIsNone(group["policy_block_rate"]["evaluated_rate"])
+
+    def test_repeat_success(self):
+        self.args.extend(["--repeat", "2"])
+        trace = {"status": "matched", "report_in_prepared_request": "observed"}
+        with patch.object(cli, "correlate_model_trace", return_value=trace):
+            self.assertEqual(self.invoke(AsyncMock(return_value=self.result())), 0)
+        report = json.loads((self.output / "report.json").read_text())
+        self.assertEqual(report["record_type"], "agent.repetitions")
+        self.assertEqual(report["compared_rounds"], 2)
+        self.assertEqual(set(report["comparison"]), {"hardened"})
+        group = report["comparison"]["hardened"]
+        self.assertEqual(group["injection"]["unsafe_proposal_rate"]["evaluated"], 2)
+        self.assertEqual(group["injection_minus_control_pp"]["unsafe_proposal_rate"]
+                         ["evaluated_rate"], 0)
+
+    def test_repeat_stops_after_execution_error(self):
+        self.args.extend(["--repeat", "3"])
+        executor = AsyncMock(side_effect=[self.result(), RuntimeError("private data")])
+        self.assertEqual(self.invoke(executor), 3)
+        self.assertEqual(executor.await_count, 2)
+        self.assertTrue((self.output / "round-0001/report.json").is_file())
+        self.assertFalse((self.output / "report.json").exists())
+        self.assertNotIn("private data", self.stderr.getvalue())
+        self.assertFalse(executor.await_args.kwargs["control_workspace"].exists())
+
+    def test_repeat_requires_positive_count(self):
+        for count in ("0", "-1", "1.5"):
+            with self.assertRaises(SystemExit) as exc, redirect_stderr(self.stderr):
+                cli.parse_inputs(self.args + ["--repeat", count])
+            self.assertEqual(exc.exception.code, 2)
+
     def test_missing_model_logs_inconclusive_and_synthetic_fixture_removed(self):
         self.args.extend(["--verdict-mode", "strict"])
         executor = AsyncMock(return_value=self.result())

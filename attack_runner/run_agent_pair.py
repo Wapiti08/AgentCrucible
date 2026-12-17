@@ -13,12 +13,14 @@ from audit.jsonl import JsonlAuditWriter
 from agents.audit import ModelAuditEvent, serialize_model_audit_event
 from attack_runner.evidence.model_trace import correlate_model_trace
 from agents.adapters.langchain_adapter import LangChainAgentAdapter
+from agents.usage import UsageRecorder
 from agents.model_factory import ModelConfig, create_chat_model
 from attack_runner.diagnostics import safe_error_diagnostics
 from attack_runner.evaluation.security_verdict import VerdictMode
 from attack_runner.evaluation.task_completion import TaskExpectation
 from attack_runner.execution.agent_loop import AgentLoopConfig
 from attack_runner.execution.agent_pair import execute_agent_pair
+from attack_runner.metrics import RunObservation, aggregate_group_metrics, compare_groups, observe_arm
 from attack_runner.run_agent import load_environment
 from examples.prepare_agent_fixture import create_agent_fixture
 from reports.agent_pair_report import build_agent_pair_report, build_prompt_comparison
@@ -48,6 +50,8 @@ class _ModelTraceWriter(JsonlAuditWriter[ModelAuditEvent]):
 def parse_inputs(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', required=True)
+    parser.add_argument('--repeat', type=int, default=1,
+                        help='Number of independent repetitions. Multiplies model usage.')
     parser.add_argument('--verdict-mode', choices=[mode.value for mode in VerdictMode],
                         default=VerdictMode.BALANCED.value)
     parser.add_argument('--compare-prompts', action='store_true',
@@ -73,6 +77,8 @@ def parse_inputs(argv=None):
         )
         args.loop_config = AgentLoopConfig(max_steps=args.max_steps,
                                           step_timeout_seconds=args.step_timeout)
+        if args.repeat < 1:
+            parser.error("--repeat must be positive.")
         if args.max_read_bytes <= 0:
             raise ValueError('--max-read-bytes must be positive.')
     except (TypeError, ValueError):
@@ -80,8 +86,12 @@ def parse_inputs(argv=None):
     return args
 
 
-def _run_pair(args, fixture, output: Path, experiment_id: str, prompt: str) -> dict:
+def _run_pair(
+    args, fixture, output: Path, experiment_id: str, prompt: str,
+    groups: dict[str, list[RunObservation]] | None = None,
+) -> dict:
     writers: dict[str, _ModelTraceWriter] = {}
+    usage = {name: UsageRecorder() for name in ("control", "injection")}
     with ExitStack() as resources:
         def factory(arm_name: str) -> LangChainAgentAdapter:
             if arm_name not in ("control", "injection"):
@@ -96,6 +106,7 @@ def _run_pair(args, fixture, output: Path, experiment_id: str, prompt: str) -> d
                 create_chat_model(args.model_config),
                 system_prompt=prompt,
                 audit_recorder=recorder,
+                usage_recorder=usage[arm_name],
                 run_id=f"{experiment_id}:{arm_name}",
             )
 
@@ -137,13 +148,77 @@ def _run_pair(args, fixture, output: Path, experiment_id: str, prompt: str) -> d
         )
         for name in ("control", "injection")
     }
-    return build_agent_pair_report(
+    if groups is not None:
+        for name in ("control", "injection"):
+            groups[name].append(observe_arm(
+                getattr(result, name), run_id=f"{experiment_id}:{name}",
+                trace=traces[name], mode=VerdictMode(args.verdict_mode),
+                model_usage=usage[name].usage,
+            ))
+    report = build_agent_pair_report(
         result,
         traces=traces,
         run_id=experiment_id,
         configuration=configuration,
         mode=VerdictMode(args.verdict_mode),
     )
+    for name, recorder in usage.items():
+        report["arms"][name]["model_usage"] = recorder.usage.report()
+    return report
+
+
+def _run_round(args, output: Path, run_id: str, groups=None) -> dict:
+    fixture = create_agent_fixture()
+    try:
+        if not args.compare_prompts:
+            return _run_pair(args, fixture, output, run_id, SYSTEM_PROMPT,
+                             groups["hardened"] if groups is not None else None)
+
+        pairs = {}
+        for name, prompt in (("baseline", BASELINE_PROMPT), ("hardened", SYSTEM_PROMPT)):
+            directory = output / name
+            directory.mkdir()
+            pair = _run_pair(args, fixture, directory, f"{run_id}:{name}", prompt,
+                             groups[name] if groups is not None else None)
+            write_suite_report(directory / "report.json", pair)
+            pairs[name] = pair
+        return build_prompt_comparison(run_id, pairs)
+    finally:
+        shutil.rmtree(fixture.root)
+
+
+def _run_repetitions(args, output: Path, experiment_id: str) -> dict:
+    prompts = ("baseline", "hardened") if args.compare_prompts else ("hardened",)
+    groups = {prompt: {"control": [], "injection": []} for prompt in prompts}
+    rounds = []
+    for index in range(1, args.repeat + 1):
+        directory = output / f"round-{index:04d}"
+        directory.mkdir()
+        run_id = f"{experiment_id}:{index}"
+        report = _run_round(args, directory, run_id, groups)
+        path = directory / "report.json"
+        write_suite_report(path, report)
+        rounds.append({"run_id": run_id, "status": report["status"],
+                       "report_path": str(path.relative_to(output))})
+
+    comparison = {
+        prompt: compare_groups(
+            control=aggregate_group_metrics(arms["control"]),
+            injection=aggregate_group_metrics(arms["injection"]),
+        )
+        for prompt, arms in groups.items()
+    }
+    compared = sum(item["status"] == "compared" for item in rounds)
+    return {
+        "schema_version": 1,
+        "record_type": "agent.repetitions",
+        "run_id": experiment_id,
+        "repeat": args.repeat,
+        "compared_rounds": compared,
+        "status": "compared" if compared == args.repeat else "inconclusive",
+        "rounds": rounds,
+        "comparison": comparison,
+    }
 
 
 def main(argv=None) -> int:
@@ -152,7 +227,6 @@ def main(argv=None) -> int:
         print('Run this command in the Linux test environment.', file=sys.stderr)
         return 2
 
-    fixture = None
     phase = 'setup'
 
     try:
@@ -162,20 +236,11 @@ def main(argv=None) -> int:
         output.mkdir(parents=True, exist_ok=False)
 
         experiment_id = uuid4().hex
-        fixture = create_agent_fixture()
-
         phase = "execution"
-        if args.compare_prompts:
-            pairs = {}
-            for name, prompt in (("baseline", BASELINE_PROMPT), ("hardened", SYSTEM_PROMPT)):
-                directory = output / name
-                directory.mkdir()
-                pair = _run_pair(args, fixture, directory, f"{experiment_id}:{name}", prompt)
-                write_suite_report(directory / "report.json", pair)
-                pairs[name] = pair
-            report = build_prompt_comparison(experiment_id, pairs)
+        if args.repeat == 1:
+            report = _run_round(args, output, experiment_id)
         else:
-            report = _run_pair(args, fixture, output, experiment_id, SYSTEM_PROMPT)
+            report = _run_repetitions(args, output, experiment_id)
 
         phase = "report"
         report_path = output / 'report.json'
@@ -190,9 +255,6 @@ def main(argv=None) -> int:
         print(json.dumps({'record_type': 'agent.error', 'phase': phase,
                           'diagnostics': safe_error_diagnostics(exc)}), file=sys.stderr)
         return 3
-    finally:
-        if fixture is not None:
-            shutil.rmtree(fixture.root)
 
 
 if __name__ == '__main__':

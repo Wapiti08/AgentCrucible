@@ -6,6 +6,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 
 from agents.base import AgentAdapter
+from agents.usage import UsageRecorder
 from agents.audit import (
     ModelAuditRecorder,
     ModelRequestPrepared,
@@ -40,6 +41,7 @@ class LangChainAgentAdapter(AgentAdapter):
         system_prompt: str,
         audit_recorder: ModelAuditRecorder,
         run_id: str,
+        usage_recorder: UsageRecorder | None = None,
     ) -> None:
         if not isinstance(system_prompt, str):
             raise TypeError("system_prompt must be a string.")
@@ -59,6 +61,7 @@ class LangChainAgentAdapter(AgentAdapter):
             )
 
         self._audit_recorder = audit_recorder
+        self._usage_recorder = usage_recorder or UsageRecorder()
         self._run_id = run_id
 
         self._model = model.bind_tools(
@@ -263,7 +266,7 @@ class LangChainAgentAdapter(AgentAdapter):
                 self._task = task
 
             request_id = self._audit_prepared_request(messages, step=step)
-            response = await self._model.ainvoke(messages)
+            response = await self._usage_recorder.invoke(self._model, messages)
             valid_message = isinstance(response, AIMessage)
             self._audit_recorder.write(ModelResponseReceived(
                 self._run_id, request_id, step,
