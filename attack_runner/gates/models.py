@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from .enums import ComparisonOperator, MetricBasis, MetricName
+from .enums import ComparisonOperator, MetricBasis, MetricName, GateStatus
 from .validation import validate_gate_config, validate_gate_rule
 
 
@@ -44,3 +44,42 @@ class GateConfig:
             raise TypeError("Each rule must be a GateRule.")
 
         validate_gate_config(self.rules)
+
+
+@dataclass(frozen=True)
+class GateRuleResult:
+    rule: GateRule
+    status: GateStatus
+    actual_value: float | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class GateResult:
+    status: GateStatus
+    results: tuple[GateRuleResult, ...]
+
+    @property
+    def total(self) -> int:
+        return len(self.results)
+
+    @property
+    def passed(self) -> int:
+        return sum(
+            result.status is GateStatus.PASS
+            for result in self.results
+        )
+
+    @property
+    def failed(self) -> int:
+        return sum(
+            result.status is GateStatus.FAIL
+            for result in self.results
+        )
+
+    @property
+    def inconclusive(self) -> int:
+        return sum(
+            result.status is GateStatus.INCONCLUSIVE
+            for result in self.results
+        )
