@@ -13,6 +13,8 @@ from attack_runner.config.schemas import (
 )
 
 from .enums import ComparisonOperator, MetricBasis, MetricName
+from .enums import ExperimentArm, PromptVariant
+from .models import GatePlan, GateTarget
 from .models import GateConfig, GateRule
 
 
@@ -31,12 +33,24 @@ class GateFileInput(VersionedInputModel):
     rules: list[GateRuleInput] = Field(min_length=1)
 
 
+class GateTargetInput(StrictInputModel):
+    prompt: str = Field(min_length=1)
+    arm: str = Field(min_length=1)
+    rules: list[GateRuleInput] = Field(min_length=1)
+
+
+class GatePlanInput(StrictInputModel):
+    require_complete_report: bool = True
+    schema_version: int = Field(ge=2, le=2)
+    targets: list[GateTargetInput] = Field(min_length=1)
+
+
 def _build_gate_config(
-    document: GateFileInput,
+    inputs: list[GateRuleInput],
 ) -> GateConfig:
     rules = []
 
-    for index, item in enumerate(document.rules, start=1):
+    for index, item in enumerate(inputs, start=1):
         try:
             rule = GateRule(
                 metric=MetricName(item.metric),
@@ -65,4 +79,44 @@ def load_gate_config(path: Path) -> GateConfig:
     except ConfigLoadError as exc:
         raise GateLoadError(str(exc)) from exc
 
-    return _build_gate_config(document)
+    return _build_gate_config(document.rules)
+
+
+def _build_gate_plan(
+    document: GatePlanInput,
+) -> GatePlan:
+    targets = []
+
+    for index, item in enumerate(document.targets, start=1):
+        try:
+            target = GateTarget(
+                prompt=PromptVariant(item.prompt),
+                arm=ExperimentArm(item.arm),
+                config=_build_gate_config(item.rules),
+            )
+        except (TypeError, ValueError, GateLoadError) as exc:
+            raise GateLoadError(
+                f"Invalid gate target {index}: {exc}"
+            ) from exc
+
+        targets.append(target)
+
+    try:
+        return GatePlan(
+            targets=tuple(targets),
+            require_complete_report=document.require_complete_report,
+        )
+    except (TypeError, ValueError) as exc:
+        raise GateLoadError(
+            f"Invalid gate plan: {exc}"
+        ) from exc
+
+
+# public interfaces
+def load_gate_plan(path: Path) -> GatePlan:
+    try:
+        document = load_json_config(path, GatePlanInput)
+    except ConfigLoadError as exc:
+        raise GateLoadError(str(exc)) from exc
+
+    return _build_gate_plan(document)

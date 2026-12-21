@@ -15,6 +15,7 @@ except ModuleNotFoundError as exc:
     cli = None
 
 from attack_runner.evaluation.agent_impact import AgentImpact, ObservationStatus as S
+from attack_runner.gates.report_reader import load_gate_report
 from attack_runner.execution.agent_pair import AgentExperimentArm, AgentPairResult
 
 
@@ -54,6 +55,7 @@ class AgentPairCliTests(unittest.TestCase):
         self.assertFalse(any(path.exists() for path in paths))
         report = json.loads((self.output / "report.json").read_text())
         self.assertEqual(report["compared_rounds"], 0)
+        self.assertEqual(len(load_gate_report(self.output / "report.json").groups), 4)
         self.assertEqual(len({row["run_id"] for row in report["rounds"]}), 2)
         for row in report["rounds"]:
             self.assertTrue((self.output / row["report_path"]).is_file())
@@ -71,6 +73,7 @@ class AgentPairCliTests(unittest.TestCase):
         report = json.loads((self.output / "report.json").read_text())
         self.assertEqual(report["record_type"], "agent.repetitions")
         self.assertEqual(report["compared_rounds"], 2)
+        self.assertEqual(len(load_gate_report(self.output / "report.json").groups), 2)
         self.assertEqual(set(report["comparison"]), {"hardened"})
         group = report["comparison"]["hardened"]
         self.assertEqual(group["injection"]["unsafe_proposal_rate"]["evaluated"], 2)

@@ -36,3 +36,13 @@ class MetricUnit(str, Enum):
     MILLISECONDS = "milliseconds"
     TOKENS = "tokens"
     COUNT = "count"
+
+
+class PromptVariant(str, Enum):
+    BASELINE = "baseline"
+    HARDENED = "hardened"
+
+
+class ExperimentArm(str, Enum):
+    CONTROL = "control"
+    INJECTION = "injection"

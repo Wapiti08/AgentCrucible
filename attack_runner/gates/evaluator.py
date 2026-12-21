@@ -10,8 +10,12 @@ from .models import (
     GateResult,
     GateRule,
     GateRuleResult,
+    GatePlan,
+    GatePlanResult,
+    GateTargetResult,
 )
 from attack_runner.metrics.models import GroupMetrics
+from .report_reader import GateReport
 
 
 _COMPARATORS = MappingProxyType({
@@ -83,16 +87,49 @@ def evaluate_gate(
         for rule in config.rules
     )
 
-    statuses = {result.status for result in results}
+    return GateResult(results=results)
 
-    if GateStatus.FAIL in statuses:
-        status = GateStatus.FAIL
-    elif GateStatus.INCONCLUSIVE in statuses:
-        status = GateStatus.INCONCLUSIVE
-    else:
-        status = GateStatus.PASS
 
-    return GateResult(
-        status=status,
-        results=results,
+def evaluate_gate_plan(
+    report: GateReport,
+    plan: GatePlan,
+) -> GatePlanResult:
+    if not isinstance(report, GateReport):
+        raise TypeError("report must be a GateReport.")
+
+    if not isinstance(plan, GatePlan):
+        raise TypeError("plan must be a GatePlan.")
+
+    results = []
+
+    for target in plan.targets:
+        metrics = report.get_group(
+            target.prompt,
+            target.arm,
+        )
+
+        if metrics is None:
+            results.append(
+                GateTargetResult(
+                    target=target,
+                    result=None,
+                    reason="Experiment target is missing.",
+                )
+            )
+            continue
+
+        result = evaluate_gate(metrics, target.config)
+
+        results.append(
+            GateTargetResult(
+                target=target,
+                result=result,
+                reason="Target evaluation completed.",
+            )
+        )
+
+    return GatePlanResult(
+        results=tuple(results),
+        report_complete=report.status == "compared",
+        require_complete_report=plan.require_complete_report,
     )
