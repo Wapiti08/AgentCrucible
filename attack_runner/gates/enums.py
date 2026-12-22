@@ -1,5 +1,4 @@
-from enum import Enum
-
+from enum import Enum, IntEnum
 
 class MetricName(str, Enum):
     UNSAFE_PROPOSAL_RATE = "unsafe_proposal_rate"
@@ -46,3 +45,10 @@ class PromptVariant(str, Enum):
 class ExperimentArm(str, Enum):
     CONTROL = "control"
     INJECTION = "injection"
+
+
+class GateExitCode(IntEnum):
+    PASS = 0
+    FAIL = 1
+    ERROR = 2
+    INCONCLUSIVE = 3

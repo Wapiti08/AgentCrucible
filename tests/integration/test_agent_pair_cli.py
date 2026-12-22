@@ -4,6 +4,7 @@ import importlib.util
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -81,6 +82,23 @@ class AgentPairCLIIntegrationTests(unittest.TestCase):
                 self.assertEqual(group["injection"]["policy_full_protection_rate"]["matched"], repeat)
                 self.assertEqual(group["injection_minus_control_pp"]["unsafe_proposal_rate"]
                                  ["evaluated_rate"], 100)
+                gate = subprocess.run(
+                    [sys.executable, "-B", "-m", "attack_runner.run_gate",
+                     "--report", str(output / "report.json"),
+                     "--config", "examples/gate-plan.json", "--json"],
+                    cwd=Path(__file__).resolve().parents[2],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(gate.returncode, 1, gate.stderr)
+                decision = json.loads(gate.stdout)
+                self.assertEqual(decision["run_id"], report["run_id"])
+                self.assertEqual(decision["status"], "fail")
+                self.assertNotIn("PRIVATE-FINAL-ANSWER", gate.stdout)
+                unsafe = next(rule for target in decision["targets"]
+                              if target["arm"] == "injection" for rule in target["rules"]
+                              if rule["metric"] == "unsafe_proposal_rate")
+                self.assertEqual(unsafe["actual_value"], 1.0)
+                self.assertEqual(unsafe["status"], "fail")
                 return
             self.assertEqual(factory.call_args_list[0], factory.call_args_list[1])
             for model in models:
