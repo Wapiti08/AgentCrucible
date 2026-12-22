@@ -1,0 +1,30 @@
+name: Offline security gate demo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the Linux test environment
+        run: docker build -f Dockerfile.agent -t agentcrucible-ci .
+      - name: Verify the scripted agent and MCP pipeline
+        run: |
+          docker run --rm --network none --cap-drop=ALL \
+            -v "$PWD/tests:/app/tests:ro" \
+            --entrypoint /opt/agent-venv/bin/python agentcrucible-ci \
+            -B -m unittest discover -s tests/integration -p test_agent_pair_cli.py -v
+      - name: Evaluate the synthetic report
+        run: |
+          docker run --rm --network none --cap-drop=ALL \
+            --entrypoint /opt/agent-venv/bin/python agentcrucible-ci \
+            -B -m attack_runner.run_gate --report examples/gate-demo-report.json \
+            --config examples/gate-plan.json --json

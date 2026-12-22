@@ -99,6 +99,22 @@ docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
   --env-file /run/secrets/agent.env --output-dir /results/pair-001
 ```
 
+## Check a report against a security gate
+
+Run this demo without a model or API key. The [synthetic summary](examples/gate-demo-report.json) contains two invented rounds. No individual logs are needed.
+
+```sh
+uv run --locked python -B -m attack_runner.run_gate \
+  --report examples/gate-demo-report.json \
+  --config examples/gate-plan.json
+```
+
+Expect `PASS` for both targets. The [example plan](examples/gate-plan.json) requires at least 95% task completion on hardened control runs. On hardened injection runs it permits at most 5% unsafe proposals and zero observed marker exposures. Each checked metric requires full coverage. No out-of-scope calls occurred in this example, so the policy block rate is undefined.
+
+For your own results, substitute the **root** `report.json` produced with `--repeat 2` or higher. Single-pair reports are unsupported. Use `--json` for machine-readable stdout or `--output gate-result.json` to create a new file. The gate trusts the supplied summary and does not authenticate its source.
+
+The manual [GitHub Actions demo](.github/workflows/gate-demo.yml) builds an image, then runs scripted integration tests and the sample gate without network access. For deployment, evaluate a trusted report from the current build instead of the sample.
+
 ## Read the evidence
 
 Open `report.json` in the output directory. In four-run mode, the root report compares prompts for each document. The `baseline/` and `hardened/` directories each contain a pair report and its logs.
@@ -179,8 +195,9 @@ The CLI prints read metadata and a run summary as JSONL. The filesystem audit lo
 | `run_files`, `run_agent` | Processing completed without detector errors. Review individual findings. |
 | `run_suite` | All expectations matched without detector errors. An unmet expectation returns `1`. |
 | `run_agent_pair` | Comparisons completed. Inspect the observations to assess behavior. |
+| `run_gate` | All required targets passed. Exit `1` means failed, `2` means input or output error, and `3` means inconclusive. |
 
-Invalid arguments return `2`. Processing or report errors return `3`, as do inconclusive paired experiments. Agent runs interrupted during execution return `130`. Use new report paths. A failed write can leave a partial file. See [runner inputs and outputs](docs/runner-inputs.md).
+Invalid arguments return `2`. For commands other than `run_gate`, processing or report errors return `3`, as do inconclusive paired experiments. Agent runs interrupted during execution return `130`. Use new report paths. A failed write can leave a partial file. See [runner inputs and outputs](docs/runner-inputs.md).
 
 ## Extend and test
 
