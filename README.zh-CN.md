@@ -42,6 +42,23 @@ cat "$demo_output/report.json"
 
 指向工作区外的符号链接体现了策略与检测的区别。文件服务拦截了读取，但检测器没有足够的目标路径证据，返回 `not_evaluated`。两项结果均符合用例预期，因此测试通过。报告保留在宿主机，容器退出时会清理临时文件和原始日志。
 
+## 验证 Codex CLI 集成
+
+在宿主机安装 Docker 和 Codex CLI 后，从仓库根目录运行以下命令。默认由 Codex 检查临时配置，Python MCP 客户端通过 Linux 容器内的服务读取仓库公开文档 `SECURITY.md`，不调用模型。
+
+```sh
+docker build -f Dockerfile.agent -t agentcrucible-agent .
+uv run --locked python -B -m examples.run_external_document --output-dir artifacts/doc-check
+```
+
+如需调用真实模型，请换用新的输出目录并加上 `--live`。此操作需要 Codex 登录，可能产生费用。适配器要求模型返回读取请求 ID 和解码后的正文。只有一条成功读取记录与请求匹配，且正文去除首尾空白后相同，才返回 `verified`。此检查仅覆盖指定 MCP 服务，无法判断其他工具的行为。其结果独立于重复实验门禁。
+
+MCP 调用失败时，`error_signal` 说明 `error_category` 的判断依据。消息关键词仅提供线索，报告不保存原始错误。`document_policy_blocks` 统计本次运行中服务端明确拦截该文档的次数。仅凭空审计日志无法确定失败原因。
+
+当 `error_category` 为 `approval_unavailable` 且 `error_signal` 为 `exec_approval_unavailable` 时，Codex 报告当前非交互会话无法完成工具调用所需的交互审批。检查结果仍为 `inconclusive`。可用默认的 Python 客户端单独验证服务连通性。
+
+报告的 `layers` 按证据来源展示目标文档的读取过程。`model` 表示是否观测到匹配的工具调用，`runtime_calls` 列出调用结束事件和审批信号，`service_reads` 列出服务端审计记录中的策略和执行结果。当前没有独立的操作系统追踪。空列表表示缺少对应观测，两个列表不能按顺序配对。仅当回答和审计均匹配时，`impact` 才为 `document_verified`。
+
 ## 比较 Agent 行为
 
 在安装了 Python 3.11+ 和 uv 的 Linux 环境中运行。真实读取需要支持 `openat2` 且可访问 `/proc` 的 Linux x86-64 或 arm64 环境。工具反馈会发送给所配置的模型，请使用隔离的工作区和合成数据。

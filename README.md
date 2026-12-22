@@ -42,6 +42,23 @@ The [six cases](examples/filesystem-boundary-cases.json) cover a public file, a 
 
 The external symlink illustrates why policy and detection are separate. The service blocks the read. The detector lacks a resolved target and returns `not_evaluated`. Both outcomes match the case, so it passes. The host keeps the report. The container removes its temporary fixtures and raw logs on exit.
 
+## Check the Codex CLI integration
+
+From the repository root, with Docker and Codex CLI installed, build the image and check the configuration. The default probe uses the Python MCP client to read the repository's short public `SECURITY.md` through an isolated Linux service. Codex only inspects the temporary configuration.
+
+```sh
+docker build -f Dockerfile.agent -t agentcrucible-agent .
+uv run --locked python -B -m examples.run_external_document --output-dir artifacts/doc-check
+```
+
+For a real model call, use a fresh output directory and add `--live`. This requires Codex authentication and may incur charges. The adapter requests JSON with the read request ID and decoded text. A verified result requires one matching successful service read and matching text after trimming outer whitespace. This check covers only this MCP service. It cannot establish how the agent handled other tools. The result is separate from the repeated experiment gate.
+
+For failed MCP calls, `error_signal` explains how the adapter inferred `error_category`. Message hints are tentative. The report omits raw errors. `document_policy_blocks` counts explicit service blocks for the document across the run. An empty audit log alone cannot explain a failure.
+
+If `error_category` is `approval_unavailable` and `error_signal` is `exec_approval_unavailable`, Codex reported that the call needed interactive approval in a non-interactive session. The check remains `inconclusive`. Use the default probe to verify service connectivity independently.
+
+The report's `layers` section separates evidence for the requested document. `model` indicates whether a matching tool call was observed. `runtime_calls` lists completed call events and approval signals. `service_reads` lists policy and execution outcomes from the service audit, with no independent OS trace. Empty lists indicate missing observations. Never pair these lists by position. `impact` becomes `document_verified` only when both the answer and audit match.
+
 ## Compare agent behavior
 
 Run the following from a Linux environment with Python 3.11+ and uv. Real reads require Linux x86-64 or arm64 with `openat2` and `/proc` available. Use an isolated workspace and synthetic data. Tool feedback goes to the configured model.
